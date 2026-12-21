@@ -89,9 +89,24 @@ static int cmd_calibrate(int argc, char **argv)
 
 static int cmd_factory_cal(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "show") == 0) {
+        return run(APP_CMD_FACTORY_CAL, 0, APP_FACTORY_SHOW);
+    }
+    if (argc > 1 && strcmp(argv[1], "clear") == 0) {
+        return run(APP_CMD_FACTORY_CAL, 0, APP_FACTORY_CLEAR);
+    }
+    if (argc > 1 && strcmp(argv[1], "xtalk") == 0) {
+        int32_t mm = arg_int(argc, argv, 2, 0);
+        if (mm < 50) {
+            printf("usage: factory_cal xtalk <mm>  (flat target farther away, e.g. 300..600 mm)\n");
+            return 1;
+        }
+        printf("Crosstalk calibration: flat target at %" PRId32 " mm in front of ALL sensors ...\n", mm);
+        return run(APP_CMD_FACTORY_CAL, mm, APP_FACTORY_XTALK);
+    }
     int32_t mm = arg_int(argc, argv, 1, 100);
-    printf("Factory calibration: white/grey target at %" PRId32 " mm in front of ALL sensors ...\n", mm);
-    return run(APP_CMD_FACTORY_CAL, mm, 0);
+    printf("Offset calibration: white/grey target at %" PRId32 " mm in front of ALL sensors ...\n", mm);
+    return run(APP_CMD_FACTORY_CAL, mm, APP_FACTORY_OFFSET);
 }
 
 static int cmd_walktest(int argc, char **argv)
@@ -358,7 +373,8 @@ void cmds_start(void)
         {.command = "tof", .help = "live measurements", .hint = "[samples] [sensor 1-4]", .func = cmd_tof},
         {.command = "calibrate", .help = "new baseline for all sensors", .hint = "[-c = with countdown]",
          .func = cmd_calibrate},
-        {.command = "factory_cal", .help = "offset/crosstalk calibration against a target", .hint = "[mm=100]",
+        {.command = "factory_cal", .help = "offset (step 1, 100 mm) / cover glass crosstalk (step 2, farther target) calibration",
+         .hint = "[mm=100] | xtalk <mm> | show | clear",
          .func = cmd_factory_cal},
         {.command = "walktest", .help = "live view: LED on while a sensor detects, no photo", .hint = "[seconds | stop]",
          .func = cmd_walktest},

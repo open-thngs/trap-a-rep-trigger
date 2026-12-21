@@ -164,7 +164,9 @@ status                        mode, sensors, baselines, counters
 i2c_scan                      expect 0x14 0x1e 0x28 0x32
 tof [n] [sensor]              live distance/status/sigma/signal/ambient
 calibrate [-c]                new baseline (-c: with countdown)
-factory_cal [mm]              offset/crosstalk calibration, target at mm (default 100) in front of all sensors
+factory_cal [mm]              step 1: offset, flat target at mm (default 100) in front of all sensors
+factory_cal xtalk <mm>        step 2 (cover glass only): crosstalk, flat target farther away (300..600 mm)
+factory_cal show|clear        show / delete the stored per-sensor values (kept on config reset)
 walktest [s | stop]           live view: LED on while a sensor detects (every single measurement, no confirmation)
 trigger                       take a photo
 config [get [name]]           list settings with range and help
@@ -238,7 +240,11 @@ follows ST STSW-IMG034 / AN5870.
 - Noise and bias at 3/10/30/60 cm and "open", indoors and in sunlight (`tof 100`). Then tune
   `min_margin_mm`, `k_sigma_x10` and `max_range_mm`.
 - Interference: one sensor alone vs. all four (`tof 100 1` vs. `tof 100`).
-- Whether the ULP mode honours the offset/crosstalk registers (`factory_cal`).
+- Offset and crosstalk registers both work in ULP mode. Verified on a device with cover glass:
+  uncalibrated, two sensors read ~30 mm short at 300 mm and reported phantom targets at
+  5-24 mm towards an open ceiling. After `factory_cal 100` + `factory_cal xtalk 300` all four
+  read 299-303 mm at 300 mm and nothing towards the ceiling. Doing the crosstalk step at the
+  offset distance always gives ~0 kcps, hence two steps.
 - Whether the level-low interrupt already ignores invalid measurements in ULP mode. The
   firmware validates anyway; this only affects how often `rejected` shows up.
 - LED leakage during light sleep, and current per profile.

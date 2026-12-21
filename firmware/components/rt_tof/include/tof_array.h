@@ -44,7 +44,12 @@ esp_err_t tof_wait_sample(int i, uint32_t timeout_ms, vl53_meas_t *m);
 esp_err_t tof_baseline(int i, const det_params_t *p, det_baseline_t *out);
 
 void tof_set_factory(int i, bool valid, int16_t offset_mm, uint16_t xtalk_kcps);
-/* Offset + cover glass crosstalk calibration against a target at target_mm. */
-esp_err_t tof_factory_cal(int i, uint16_t target_mm, int16_t *offset_mm, uint16_t *xtalk_kcps);
+bool tof_get_factory(int i, int16_t *offset_mm, uint16_t *xtalk_kcps);
+/* Step 1 (ST order): offset against a target at target_mm (ST: 100 mm). Resets crosstalk to 0.
+ * measured_mm: mean distance before the correction. */
+esp_err_t tof_cal_offset(int i, uint16_t target_mm, int16_t *offset_mm, uint16_t *measured_mm);
+/* Step 2: cover glass crosstalk, keeps the offset. Target at the distance where the sensor starts to
+ * read too short because of the glass (e.g. 300..600 mm). measured_mm: mean before the correction. */
+esp_err_t tof_cal_xtalk(int i, uint16_t target_mm, uint16_t *xtalk_kcps, uint16_t *measured_mm);
 
 void tof_i2c_scan(void);

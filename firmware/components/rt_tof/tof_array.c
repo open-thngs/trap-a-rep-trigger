@@ -270,36 +270,61 @@ static int collect(int i, int n, uint32_t *sum_d, uint32_t *sum_sig, uint32_t *s
     return valid;
 }
 
-esp_err_t tof_factory_cal(int i, uint16_t target_mm, int16_t *offset_mm, uint16_t *xtalk_kcps)
+bool tof_get_factory(int i, int16_t *offset_mm, uint16_t *xtalk_kcps)
+{
+    *offset_mm = s_sen[i].offset_mm;
+    *xtalk_kcps = s_sen[i].xtalk_kcps;
+    return s_sen[i].factory_valid;
+}
+
+#define CAL_SAMPLES 32
+
+esp_err_t tof_cal_offset(int i, uint16_t target_mm, int16_t *offset_mm, uint16_t *measured_mm)
 {
     vl53_t *d = &s_sen[i].dev;
     uint32_t sd, ss, sp;
-    const int n = 32;
 
-    /* Offset (ST ULD algorithm): measure without offset, correct to target. */
+    /* ST ULD algorithm: measure without offset and crosstalk, correct to target. */
     if (vl53_set_offset(d, 0) != ESP_OK || vl53_set_xtalk(d, 0) != ESP_OK) {
         return ESP_FAIL;
     }
-    int v = collect(i, n, &sd, &ss, &sp);
-    if (v < n / 2) {
+    int v = collect(i, CAL_SAMPLES, &sd, &ss, &sp);
+    if (v < CAL_SAMPLES / 2) {
         return ESP_ERR_INVALID_RESPONSE;
     }
-    int off = (int)target_mm - (int)(sd / (uint32_t)v);
-    *offset_mm = (int16_t)off;
-    vl53_set_offset(d, *offset_mm);
+    int avg = (int)((sd + (uint32_t)v / 2) / (uint32_t)v);
+    *measured_mm = (uint16_t)avg;
+    *offset_mm = (int16_t)((int)target_mm - avg);
+    if (vl53_set_offset(d, *offset_mm) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    tof_set_factory(i, true, *offset_mm, 0);
+    return ESP_OK;
+}
 
-    /* Crosstalk (ST ULD algorithm): xtalk = (1 - d/target) * signal/spads, max 127 kcps. */
-    v = collect(i, n, &sd, &ss, &sp);
-    if (v < n / 2) {
+esp_err_t tof_cal_xtalk(int i, uint16_t target_mm, uint16_t *xtalk_kcps, uint16_t *measured_mm)
+{
+    vl53_t *d = &s_sen[i].dev;
+    uint32_t sd, ss, sp;
+
+    /* ST ULD algorithm: with offset, without crosstalk: xtalk = (1 - d/target) * signal/spads. */
+    if (vl53_set_offset(d, s_sen[i].offset_mm) != ESP_OK || vl53_set_xtalk(d, 0) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    int v = collect(i, CAL_SAMPLES, &sd, &ss, &sp);
+    if (v < CAL_SAMPLES / 2 || sp == 0) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     float avg_d = (float)sd / (float)v;
+    *measured_mm = (uint16_t)(avg_d + 0.5f);
     float xt = (1.0f - avg_d / (float)target_mm) * ((float)ss / (float)sp);
     if (xt < 0) xt = 0;
     if (xt > 127) xt = 127;
-    *xtalk_kcps = (uint16_t)xt;
-    vl53_set_xtalk(d, *xtalk_kcps);
-    tof_set_factory(i, true, *offset_mm, *xtalk_kcps);
+    *xtalk_kcps = (uint16_t)(xt + 0.5f);
+    if (vl53_set_xtalk(d, *xtalk_kcps) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    tof_set_factory(i, true, s_sen[i].offset_mm, *xtalk_kcps);
     return ESP_OK;
 }
 

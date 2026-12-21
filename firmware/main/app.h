@@ -11,7 +11,7 @@ typedef enum {
     APP_CMD_TRIGGER = 1,
     APP_CMD_CALIBRATE,  /* arg0: 1 = with countdown */
     APP_CMD_WALKTEST,   /* arg0: seconds (0 = config) */
-    APP_CMD_FACTORY_CAL,/* arg0: target distance mm */
+    APP_CMD_FACTORY_CAL,/* arg0: target distance mm, arg1: app_factory_op_t */
     APP_CMD_TOF_STREAM, /* arg0: number of samples per sensor */
     APP_CMD_CONFIG_SET, /* name, arg0 = value */
     APP_CMD_CONFIG_RESET,
@@ -23,6 +23,13 @@ typedef enum {
     APP_CMD_TIME_SET,     /* arg0: unix time (UTC) */
     APP_CMD_EVENTS_CLEAR, /* erase the counting event store */
 } app_cmd_id_t;
+
+typedef enum {
+    APP_FACTORY_OFFSET = 0, /* step 1, target ~100 mm */
+    APP_FACTORY_XTALK,      /* step 2, target farther away */
+    APP_FACTORY_SHOW,
+    APP_FACTORY_CLEAR,
+} app_factory_op_t;
 
 typedef struct {
     app_cmd_id_t id;

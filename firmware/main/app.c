@@ -810,29 +810,71 @@ static void tof_stream(int n, int only)
     arm_all();
 }
 
-static void factory_cal(int target_mm)
+static void factory_show(void)
 {
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        factory_t f;
+        if (tof_get_factory(i, &f.offset_mm, &f.xtalk_kcps)) {
+            printf("sensor %d: offset %d mm, xtalk %u kcps\n", i + 1, f.offset_mm, f.xtalk_kcps);
+        } else {
+            printf("sensor %d: not calibrated\n", i + 1);
+        }
+    }
+}
+
+static void factory_cal(int target_mm, app_factory_op_t op)
+{
+    if (op == APP_FACTORY_SHOW) {
+        factory_show();
+        return;
+    }
     stop_all();
+    if (op == APP_FACTORY_CLEAR) {
+        nvs_handle_t h;
+        if (nvs_open("factory", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_erase_all(h);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            tof_set_factory(i, false, 0, 0);
+        }
+        printf("factory calibration cleared\n");
+        calibrate(0);
+        return;
+    }
     tof_settings_t t = settings();
     for (int i = 0; i < BOARD_TOF_COUNT; i++) {
         if (!(s_st.present_mask & (1u << i))) {
             continue;
         }
-        tof_set_factory(i, false, 0, 0);
         factory_t f = {0};
+        bool had = tof_get_factory(i, &f.offset_mm, &f.xtalk_kcps);
+        if (op == APP_FACTORY_XTALK && !had) {
+            printf("sensor %d: run the offset step first ('factory_cal 100')\n", i + 1);
+            continue;
+        }
+        if (op == APP_FACTORY_OFFSET) {
+            tof_set_factory(i, false, 0, 0);
+        }
         if (tof_configure(i, &t) != ESP_OK) {
             printf("sensor %d: init failed\n", i + 1);
             continue;
         }
         tof_stop(i);
-        esp_err_t err = tof_factory_cal(i, (uint16_t)target_mm, &f.offset_mm, &f.xtalk_kcps);
+        uint16_t meas = 0;
+        esp_err_t err = op == APP_FACTORY_XTALK
+                            ? tof_cal_xtalk(i, (uint16_t)target_mm, &f.xtalk_kcps, &meas)
+                            : tof_cal_offset(i, (uint16_t)target_mm, &f.offset_mm, &meas);
         tof_stop(i);
         if (err != ESP_OK) {
             printf("sensor %d: calibration failed (%s)\n", i + 1, esp_err_to_name(err));
             continue;
         }
+        tof_get_factory(i, &f.offset_mm, &f.xtalk_kcps);
         factory_save(i, &f);
-        printf("sensor %d: offset %d mm, xtalk %u kcps\n", i + 1, f.offset_mm, f.xtalk_kcps);
+        printf("sensor %d: measured %u mm -> offset %d mm, xtalk %u kcps\n", i + 1, meas, f.offset_mm,
+               f.xtalk_kcps);
     }
     calibrate(0);
 }
@@ -858,7 +900,7 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
         start_walktest(c->arg0 > 0 ? (int)c->arg0 : (int)s_cfg.walktest_s);
         return ESP_OK;
     case APP_CMD_FACTORY_CAL:
-        factory_cal(c->arg0 > 0 ? (int)c->arg0 : 100);
+        factory_cal(c->arg0 > 0 ? (int)c->arg0 : 100, (app_factory_op_t)c->arg1);
         return ESP_OK;
     case APP_CMD_TOF_STREAM:
         tof_stream(c->arg0 > 0 ? (int)c->arg0 : 20, (int)c->arg1);
