@@ -161,9 +161,44 @@ Latency from object to shutter signal is about half an interval, plus the measur
 plus `focus_lead_ms`. To keep camera latency low, switch off the camera's standby and use
 manual focus.
 
+## PC tool `reptrap` (USB)
+
+[`tools/reptrap`](tools/reptrap/reptrap.py) is a command line tool for the PC. It finds the
+device on USB by itself and wraps the console commands below. It needs Python 3.8+.
+
+```
+pip install ./tools/reptrap        # once; installs the "reptrap" command (and pyserial)
+# or without installing:  pip install pyserial  and  python tools/reptrap/reptrap.py <command>
+```
+
+```
+reptrap list                          connected devices (port + MAC)
+reptrap status                        mode, sensors, baselines, counters
+reptrap mode [photo|count|both]       show / set the operating mode
+reptrap calibrate [-c]                new background (-c: with countdown)
+reptrap walktest [s]                  live view, prints every detection (Ctrl+C ends it)
+reptrap tof [n] [--sensor k] [--target mm] [--raw]   per-sensor statistics (mean, sd, p5, signal)
+reptrap factory-cal [--no-glass]      guided offset + cover glass crosstalk calibration, with checks
+reptrap factory-cal --show | --clear  stored calibration values
+reptrap time [sync]                   device clock vs PC / set it from the PC
+reptrap events                        counting mode summary
+reptrap events export file.csv        sync the clock, then save the CSV (drift corrected)
+reptrap events clear                  erase the event store (asks first)
+reptrap config [get [name]]           settings
+reptrap config set <name> <value> ... change settings (mode also takes photo/count/both)
+reptrap log [show [n] | clear]        trigger log
+reptrap trigger | i2c | led <color> | reboot
+reptrap shell                         the interactive device console
+reptrap raw <console command>         send any console command
+```
+
+With several devices connected, choose one with `--port COM5` or `--device dc:54:75:f1:df:44`.
+Close other serial monitors first; only one program can use the port.
+
 ## Console (USB)
 
-`idf.py -p COM4 monitor` (or any serial terminal on the USB-Serial-JTAG port), then type `help`.
+`idf.py -p COM4 monitor` (or any serial terminal on the USB-Serial-JTAG port, or `reptrap shell`),
+then type `help`.
 
 ```
 status                        mode, sensors, baselines, counters
@@ -235,6 +270,7 @@ components/
   rt_events          counting mode event store (own flash partition) + time correction
   rt_camera rt_led rt_power
 test/host            unit tests (gcc)
+tools/reptrap        PC command line tool (Python, pyserial)
 ```
 
 The ULP register table in `rt_vl53` was ported from
