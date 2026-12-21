@@ -196,6 +196,34 @@ static int cmd_config(int argc, char **argv)
     return 1;
 }
 
+static int cmd_mode(int argc, char **argv)
+{
+    static const char *const names[] = {"photo", "count", "both"};
+    if (argc >= 2) {
+        int m = -1;
+        for (int i = 0; i < 3; i++) {
+            if (strcmp(argv[1], names[i]) == 0) {
+                m = i;
+            }
+        }
+        if (m < 0) {
+            printf("usage: mode [photo|count|both]\n");
+            return 1;
+        }
+        app_cmd_t cmd = {.id = APP_CMD_CONFIG_SET, .arg0 = m};
+        strncpy(cmd.name, "mode", sizeof(cmd.name) - 1);
+        esp_err_t err = app_command(&cmd, true);
+        if (err != ESP_OK) {
+            printf("error: %s\n", esp_err_to_name(err));
+            return 1;
+        }
+    }
+    app_config_t c;
+    app_get_config(&c);
+    printf("mode %s\n", names[c.mode % 3]);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- log */
 
 static int cmd_log(int argc, char **argv)
@@ -379,6 +407,8 @@ void cmds_start(void)
         {.command = "walktest", .help = "live view: LED on while a sensor detects, no photo", .hint = "[seconds | stop]",
          .func = cmd_walktest},
         {.command = "trigger", .help = "take a photo", .func = cmd_trigger},
+        {.command = "mode", .help = "show / set the operating mode", .hint = "[photo | count | both]",
+         .func = cmd_mode},
         {.command = "config", .help = "show / change settings", .hint = "[get [name] | set <name> <value> | reset]",
          .func = cmd_config},
         {.command = "log", .help = "trigger log", .hint = "[show [n] | clear]", .func = cmd_log},

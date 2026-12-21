@@ -167,6 +167,7 @@ manual focus.
 
 ```
 status                        mode, sensors, baselines, counters
+mode [photo|count|both]       operating mode (same as config set mode 0/1/2)
 i2c_scan                      expect 0x14 0x1e 0x28 0x32
 tof [n] [sensor]              live distance/status/sigma/signal/ambient
 calibrate [-c]                new baseline (-c: with countdown)
