@@ -8,3 +8,4 @@ test/host/build/
 # partitions.csv is ignored by the *.csv rule in the top-level .gitignore
 !partitions.csv
 *.egg-info/
+__pycache__/

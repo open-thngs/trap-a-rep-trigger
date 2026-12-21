@@ -179,7 +179,7 @@ manual focus.
 device on USB by itself and wraps the console commands below. It needs Python 3.8+.
 
 ```
-pip install ./tools/reptrap        # once; installs the "reptrap" command (and pyserial)
+pip install -e ./tools/reptrap     # once; installs the "reptrap" command (and pyserial)
 # or without installing:  pip install pyserial  and  python tools/reptrap/reptrap.py <command>
 ```
 
@@ -206,13 +206,16 @@ reptrap raw <console command>         send any console command
 ```
 
 With several devices connected, choose one with `--port COM5` or `--device dc:54:75:f1:df:44`.
-Close other serial monitors first; only one program can use the port.
+Close other serial monitors first; only one program can use the port. With `-e` the command
+always runs the file in the repository, so it stays in step with the firmware; a copy installed
+without `-e` must be installed again after every update.
 
 `events export` without a file name writes `reptrap_<mac>_<date>_<time>.csv` in the current
-folder. Only after the file is written does the device move its export mark, so an interrupted
-export is simply repeated next time. If there is nothing new, no file is written. If the store
-overwrote events before they were exported (it holds about 130 000), the tool warns how many are
-missing. Keep all export files: together they are the complete record.
+folder. An existing file is never overwritten (`_2` is appended). Only after the file is written
+does the device move its export mark, so an interrupted export is simply repeated next time. If
+there is nothing new, no file is written. If the store overwrote events before they were exported
+(it holds about 130 000), the tool warns how many are missing. Keep all export files: together
+they are the complete record.
 
 ## Console (USB)
 

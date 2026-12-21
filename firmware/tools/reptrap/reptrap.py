@@ -365,9 +365,18 @@ def export_events(dev, a):
         header, rows = OLD_HEADER, [l for l in out.splitlines() if OLD_ROW.match(l)]
     else:
         header, rows = CSV_HEADER, [l for l in out.splitlines() if CSV_ROW.match(l)]
+    # lines that look like event rows but do not match the expected format: the firmware and
+    # this tool do not fit together. Better stop than write an empty file.
+    looks = [l for l in out.splitlines() if l.count(",") >= 8 and l != header and not l.startswith(("nr,", "device,"))]
+    if len(looks) != len(rows):
+        sys.exit(f"error: the device sent {len(looks)} event lines, {len(rows)} in the expected format. "
+                 "The firmware and reptrap do not match, update both. Nothing was written.")
     parsed = list(csv.DictReader([header] + rows))
     if a.file:
-        name = a.file
+        # never overwrite: with incremental exports the old file may hold data that is not on the device any more
+        name = unique_name(a.file)
+        if name != a.file:
+            print(f"note: {a.file} exists already, writing {name} instead")
     else:
         dev_id = (info or {}).get("device", "device").replace(":", "")
         name = unique_name(f"reptrap_{dev_id}_{datetime.now():%Y-%m-%d_%H%M}{'_all' if a.all else ''}.csv")
@@ -549,7 +558,12 @@ def build_parser():
 
 def main(argv=None):
     p = build_parser()
-    a = p.parse_args(argv)
+    a, extra = p.parse_known_args(argv)
+    # argparse leaves an optional positional after a flag unparsed ("events export --all f.csv")
+    if extra and a.command == "events" and getattr(a, "file", None) is None and len(extra) == 1 and not extra[0].startswith("-"):
+        a.file, extra = extra[0], []
+    if extra:
+        p.error("unrecognized arguments: " + " ".join(extra))
     if not a.command:
         p.print_help()
         return 1
