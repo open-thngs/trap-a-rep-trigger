@@ -118,7 +118,8 @@ Far away, the margin grows with the noise.
   animal covering two sensors, and one that walks along the row.
   - Limitation: two animals under neighbouring sensors at exactly the same time are merged.
   - Every sensor event is stored anyway, so both numbers are available (`sensor events`
-    and `animals`). Use `count_merge_ms 0` to never merge.
+    and `animals`). Use `count_merge_ms 0` to never merge. The viewer can redo the merging
+    afterwards with other settings (see "Viewing a counting export").
 - The sensors only look down, so there is no direction.
 - An object that stays unchanged for `stale_after_min` becomes the new background of that
   sensor. The event is marked `stale=1` so it can be filtered out.
@@ -216,6 +217,29 @@ does the device move its export mark, so an interrupted export is simply repeate
 there is nothing new, no file is written. If the store overwrote events before they were exported
 (it holds about 130 000), the tool warns how many are missing. Keep all export files: together
 they are the complete record.
+
+### Viewing a counting export
+
+Open [`tools/viewer/reptrap-viewer.html`](tools/viewer/reptrap-viewer.html) in a browser and drop
+the CSV onto it. It works offline; the file is not uploaded anywhere. It shows totals split into
+small / large animals (adjustable height limit), activity over time or per hour of the day, a
+zoomable timeline per sensor (pointing at an event highlights all events of the same animal),
+the height distribution, events per sensor and a sortable table. Filters: time range, devices,
+sensors, size, minimum duration, stale events. "Gefilterte CSV speichern" saves the filtered events.
+
+Several files can be loaded at once or added later ("+ Dateien hinzufügen", or drop more files):
+consecutive exports and exports of several devices are combined, events contained in more than
+one file count once. With several devices the timeline has one row per device and sensor. An
+animal whose first event is in a file that is not loaded is shown but not counted (it was counted
+in that file). Exports of older firmware (without `device` / `first`) still load.
+
+"Tiere zusammenfassen" decides which sensor events are one animal. "wie vom Gerät" uses the
+`animal` column. "hier berechnen" redoes it from the single sensor events with the same rule
+as the firmware (a neighbour sensor saw something at most *Zeitfenster* before the event
+started), but adjustable afterwards: time window, how far apart the sensors may be, a maximum
+height difference, and devices standing side by side (sensor 4 of one next to sensor 1 of the
+next; their clocks agree to about a second, hence the extra tolerance). The heading shows both
+counts for comparison.
 
 ## Console (USB)
 
