@@ -9,6 +9,7 @@
 
 #include "config.h"
 #include "detector.h"
+#include "events.h"
 
 static int s_fail, s_run;
 
@@ -236,8 +237,138 @@ static void test_config(void)
     }
 }
 
+static int count_firsts(const det_counter_t *c)
+{
+    int n = 0;
+    for (int i = 0; i < DET_EV_SENSORS; i++) {
+        n += (c->t[i].active && (c->t[i].flags & DET_EV_FLAG_FIRST)) ? 1 : 0;
+    }
+    return n;
+}
+
+static void test_count(void)
+{
+    det_ev_params_t p = {.gap_ms = 1000, .merge_ms = 300, .stale_ms = 60000, .stale_band_mm = 8};
+    det_counter_t c;
+
+    /* two small frogs under sensor 1 and 3 at the same time -> 2 animals */
+    det_count_init(&c, 1);
+    for (int64_t t = 0; t < 2000; t += 50) {
+        det_count_hit(&c, &p, t, 0, 240, 260);
+        det_count_hit(&c, &p, t, 2, 245, 260);
+    }
+    CHECK(c.t[0].group != c.t[2].group && count_firsts(&c) == 2);
+
+    /* each sensor ends on its own: sensor 1 leaves, sensor 3 stays */
+    for (int64_t t = 2000; t < 4000; t += 50) {
+        det_count_hit(&c, &p, t, 2, 245, 260);
+    }
+    CHECK(det_count_due(&c, &p, 3000) == 0); /* sensor 1 clear since 1950 */
+    det_count_done(&c, 0);
+    CHECK(det_count_due(&c, &p, 3000) == -1);
+    CHECK(c.t[2].active && det_count_active(&c));
+    CHECK(det_count_due(&c, &p, 4950) == 2);
+    det_count_done(&c, 2);
+    CHECK(!det_count_active(&c));
+
+    /* same sensor, second frog after the gap -> new event, new animal */
+    det_count_init(&c, 1);
+    det_count_hit(&c, &p, 0, 1, 240, 260);
+    CHECK(det_count_due(&c, &p, 1000) == 1);
+    det_count_done(&c, 1);
+    det_count_hit(&c, &p, 1500, 1, 240, 260);
+    CHECK(c.t[1].group == 2 && (c.t[1].flags & DET_EV_FLAG_FIRST));
+
+    /* wide animal covering sensors 2 and 3 at once -> one animal */
+    det_count_init(&c, 1);
+    for (int64_t t = 0; t < 1000; t += 50) {
+        det_count_hit(&c, &p, t, 1, 200, 260);
+        det_count_hit(&c, &p, t + 10, 2, 205, 260);
+    }
+    CHECK(c.t[1].group == c.t[2].group && count_firsts(&c) == 1);
+    CHECK(c.t[1].max_height_mm == 60 && c.t[2].min_dist_mm == 205);
+
+    /* the same with merging switched off -> two */
+    det_ev_params_t p0 = p;
+    p0.merge_ms = 0;
+    det_count_init(&c, 1);
+    det_count_hit(&c, &p0, 0, 1, 200, 260);
+    det_count_hit(&c, &p0, 10, 2, 205, 260);
+    CHECK(c.t[1].group != c.t[2].group && count_firsts(&c) == 2);
+
+    /* walking along the row 1 -> 4 with overlapping spots -> one animal */
+    det_count_init(&c, 1);
+    int firsts = 0;
+    for (int s = 0; s < 4; s++) {
+        for (int k = 0; k < 6; k++) {
+            int64_t t = s * 200 + k * 50;
+            det_count_hit(&c, &p, t, (uint8_t)s, 200, 260);
+            if (k == 0 && (c.t[s].flags & DET_EV_FLAG_FIRST)) firsts++;
+        }
+    }
+    CHECK(firsts == 1);
+    CHECK(c.t[0].group == c.t[3].group);
+
+    /* neighbour, but not at the same time (sensor 2 left 2 s ago) -> new animal */
+    det_count_init(&c, 1);
+    det_count_hit(&c, &p, 0, 1, 230, 260);
+    det_count_hit(&c, &p, 500, 2, 230, 260); /* sensor 2 last hit 500 ms ago > merge_ms */
+    CHECK(c.t[1].group != c.t[2].group);
+
+    /* object that does not move -> stale after 60 s, reported once per window */
+    det_count_init(&c, 1);
+    int reports = 0;
+    for (int64_t t = 0; t <= 130000; t += 100) {
+        if (det_count_hit(&c, &p, t, 3, (uint16_t)(240 + (t / 100) % 3), 260)) {
+            if (reports == 0) CHECK(t >= 60000 && t <= 60100);
+            reports++;
+        }
+    }
+    CHECK(reports == 2 && (c.t[3].flags & DET_EV_FLAG_STALE));
+
+    /* moving object never stale */
+    det_count_init(&c, 1);
+    for (int64_t t = 0; t <= 130000; t += 100) {
+        CHECK(!det_count_hit(&c, &p, t, 1, (uint16_t)((t / 100) % 2 ? 240 : 200), 260));
+    }
+
+    /* open sensor: height unknown */
+    det_count_init(&c, 1);
+    det_count_hit(&c, &p, 0, 0, 500, 0);
+    CHECK(c.t[0].max_height_mm == 0);
+}
+
+static void test_event_time(void)
+{
+    uint32_t out = 0;
+    /* no reference at all */
+    CHECK(!ev_true_time(5, 100, NULL, 0, NULL, 0, &out));
+
+    /* boot at idx 0 (clock from 0); time set at idx 10: device showed 1000, true 1700000000 */
+    uint32_t boots[] = {0, 50};
+    ev_sync_t syncs[] = {
+        {10, 1000, 1700000000u},
+        /* idx 20: one day later the device clock is 864 s fast (1 %) */
+        {20, 1700000000u + 86400u + 864u, 1700000000u + 86400u},
+        /* idx 60: after a power-on (boot at 50) the clock restarted, set at device 500 */
+        {60, 500, 1800000000u},
+    };
+    /* before the first sync: offset only */
+    CHECK(ev_true_time(5, 400, syncs, 3, boots, 2, &out) && out == 1700000000u - 600);
+    /* between syncs: drift corrected linearly (half a day -> 432 s fast removed) */
+    CHECK(ev_true_time(15, 1700000000u + 43200u + 432u, syncs, 3, boots, 2, &out));
+    CHECK(out >= 1700000000u + 43200u - 1 && out <= 1700000000u + 43200u + 1);
+    /* after the last sync of the boot period: as is */
+    CHECK(ev_true_time(30, 1700100000u, syncs, 3, boots, 2, &out) && out == 1700100000u);
+    /* new boot period: only its own sync counts */
+    CHECK(ev_true_time(55, 200, syncs, 3, boots, 2, &out) && out == 1800000000u - 300);
+    CHECK(ev_true_time(70, 1800000100u, syncs, 3, boots, 2, &out) && out == 1800000100u);
+}
+
 int main(void)
 {
+    test_count();
+    test_event_time();
     test_ground_close();
     test_margin_grows_with_noise();
     test_open();

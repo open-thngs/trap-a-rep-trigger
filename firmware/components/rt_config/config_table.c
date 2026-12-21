@@ -7,6 +7,9 @@
 /* Start values for sensor thresholds follow AN5870 table 5 (macro period 30,
  * signal 1600 kcps, sigma 45 mm). To be tuned with measurements on the device. */
 const cfg_desc_t g_cfg_desc[] = {
+    {"mode", "mode", 0xBA, true, 0, 2, MODE_PHOTO, OFF(mode), "0=photo 1=count (no camera) 2=both"},
+    {"count_gap_ms", "count_gap", 0xBB, false, 100, 60000, 1000, OFF(count_gap_ms), "sensor clear this long -> its event ends"},
+    {"count_merge_ms", "count_merge", 0xBC, false, 0, 5000, 300, OFF(count_merge_ms), "neighbour sees it within this time -> same animal (0=off)"},
     {"profile", "profile", 0xAD, true, 0, 3, PROFILE_ECO, OFF(profile), "0=eco(100ms) 1=balanced(50ms) 2=fast(20ms) 3=custom"},
     {"inter_measurement_ms", "im_ms", 0xA3, true, 20, 60000, 100, OFF(inter_measurement_ms), "sensor measuring interval"},
     {"macro_period", "macro", 0xA2, true, 1, 200, 30, OFF(macro_period), "integration time: higher = less noise, more current (255 measured unusable)"},
@@ -77,6 +80,10 @@ bool cfg_set(app_config_t *c, const cfg_desc_t *d, int32_t value)
 {
     if (!d || value < d->min || value > d->max) {
         return false;
+    }
+    if (d->offset == OFF(mode) && c->mode == MODE_PHOTO && value != MODE_PHOTO && c->profile == PROFILE_ECO) {
+        c->mode = value;
+        return cfg_set(c, cfg_find("profile"), PROFILE_BALANCED);
     }
     *field(c, d) = value;
     if (d->offset == OFF(profile)) {

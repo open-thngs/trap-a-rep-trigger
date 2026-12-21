@@ -28,6 +28,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "events.h"
 #include "led.h"
 #include "nvs.h"
 #include "power.h"
@@ -83,6 +84,9 @@ static int64_t s_next_house_ms;
 static int64_t s_next_keepalive_ms;
 static int64_t s_ble_window_end_ms;
 static int64_t s_last_reject_log_ms[BOARD_TOF_COUNT];
+static det_counter_t s_cnt; /* counting mode: one track per sensor */
+
+static void count_finish(int i);
 
 /* console output only in service mode (no USB host in the field) */
 #define SAY(...)                      \
@@ -117,6 +121,13 @@ static void publish_status(void)
     s_st.accepted = triglog_total(LOG_ACCEPTED);
     s_st.rejected = triglog_total(LOG_REJECTED);
     s_st.series = triglog_total(LOG_SERIES);
+    s_st.mode = (uint8_t)s_cfg.mode;
+    s_st.active_mask = 0;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        s_st.active_mask |= s_cnt.t[i].active ? (uint8_t)(1u << i) : 0;
+    }
+    s_st.counted = events_counted();
+    s_st.animals = events_animals();
     portEXIT_CRITICAL(&s_mux);
     if (s_ble_on) {
         ble_notify_status();
@@ -152,6 +163,27 @@ static det_params_t det_params(void)
     return p;
 }
 
+static bool counting(void)
+{
+    return s_cfg.mode != MODE_PHOTO;
+}
+
+static bool photos(void)
+{
+    return s_cfg.mode != MODE_COUNT;
+}
+
+static det_ev_params_t ev_params(void)
+{
+    det_ev_params_t p = {
+        .gap_ms = (uint32_t)s_cfg.count_gap_ms,
+        .merge_ms = (uint32_t)s_cfg.count_merge_ms,
+        .stale_ms = (uint32_t)s_cfg.stale_after_min * 60u * 1000u,
+        .stale_band_mm = (uint16_t)s_cfg.stale_band_mm,
+    };
+    return p;
+}
+
 static det_ser_params_t ser_params(void)
 {
     det_ser_params_t p = {
@@ -184,6 +216,11 @@ static void rtc_invalidate(void)
 
 static void restart_with(bool ble_off, bool forced_field, bool need_setup)
 {
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (s_cnt.t[i].active) {
+            count_finish(i);
+        }
+    }
     s_rtc.present = s_st.present_mask;
     s_rtc.ble_off = ble_off;
     s_rtc.forced_field = forced_field;
@@ -388,12 +425,93 @@ static void trigger_led(void)
     }
 }
 
+/* Unchanged object for stale_after_min -> it is the new background of that sensor. */
+static void rebaseline(uint8_t sensor)
+{
+    stop_all();
+    det_params_t p = det_params();
+    det_baseline_t b;
+    baseline_one(sensor, &p, &b);
+    portENTER_CRITICAL(&s_mux);
+    s_st.base[sensor] = b;
+    portEXIT_CRITICAL(&s_mux);
+    triglog_add(LOG_REBASELINE, sensor, b.kind, 0, b.d_low_mm, b.threshold_mm);
+    arm_all();
+}
+
+/* ---------------------------------------------------------------- counting */
+
+/* background distance for the "height" of an event, 0 if there is no ground */
+static uint16_t ground_of(int i)
+{
+    const det_baseline_t *b = &s_st.base[i];
+    bool ground = b->kind == DET_KIND_GROUND || b->kind == DET_KIND_EDGE || b->kind == DET_KIND_UNSTABLE;
+    return ground ? b->mean_mm : 0;
+}
+
+static void count_hit(int i, uint16_t dist)
+{
+    if (s_st.state == APP_STATE_WALKTEST || s_st.state == APP_STATE_CALIBRATING) {
+        return; /* walk test only blinks, nothing is stored */
+    }
+    det_ev_params_t p = ev_params();
+    if (det_count_hit(&s_cnt, &p, now_ms(), (uint8_t)i, dist, ground_of(i))) {
+        rebaseline((uint8_t)i);
+    }
+}
+
+/* Event of sensor i is over: store it. */
+static void count_finish(int i)
+{
+    const det_track_t *t = &s_cnt.t[i];
+    int64_t now_us = esp_timer_get_time();
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    /* device time of the start = now - (now - start) */
+    int64_t start_us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec - (now_us - t->start_ms * 1000);
+    int64_t dur = t->last_ms - t->start_ms;
+    ev_rec_t r = {
+        .t_s = (uint32_t)(start_us / 1000000),
+        .type = EV_REC_EVENT,
+        .sensor = (uint8_t)i,
+        .flags = t->flags,
+        .start_cs = (uint8_t)((start_us % 1000000) / 10000),
+        .v = (uint32_t)(dur > 0 ? dur : 0),
+        .group = (uint8_t)t->group,
+        .height_mm = (uint8_t)(t->max_height_mm > 255 ? 255 : t->max_height_mm),
+        .min_dist_mm = t->min_dist_mm,
+    };
+    if (events_append(&r) != 0) {
+        ESP_LOGE(TAG, "event store write failed");
+    }
+    det_count_done(&s_cnt, (uint8_t)i);
+    publish_status();
+    SAY("COUNT sensor %d: %" PRIu32 " ms, min %u mm, height %u mm, animal %s%s -> %" PRIu32 " events, %" PRIu32
+        " animals\n",
+        i + 1, r.v, r.min_dist_mm, r.height_mm, (r.flags & DET_EV_FLAG_FIRST) ? "new" : "same as neighbour",
+        (r.flags & DET_EV_FLAG_STALE) ? " (stale)" : "", events_counted(), events_animals());
+    if (s_st.service_mode) {
+        led_blink(LED_CYAN, 1, 60, 0);
+    } else if (s_cfg.led_in_field) {
+        led_blink(LED_CYAN, 1, 30, 0);
+    }
+}
+
 /* ---------------------------------------------------------------- detection fast path */
 
 static void on_detection(int i)
 {
     const bool walk = s_st.state == APP_STATE_WALKTEST;
-    const bool cam = !walk || s_cfg.walktest_cam;
+    if (counting() && s_cnt.t[i].active) {
+        /* event already confirmed: every valid sample keeps it alive */
+        vl53_meas_t m;
+        if (tof_read(i, &m) == ESP_OK && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
+            count_hit(i, m.distance_mm);
+        }
+        tof_clear(i);
+        return;
+    }
+    const bool cam = walk ? s_cfg.walktest_cam : photos() && s_st.state != APP_STATE_SERIES;
     const int64_t t0 = esp_timer_get_time();
     if (cam) {
         camera_focus(true); /* focus immediately, validation runs during the focus lead time */
@@ -439,6 +557,15 @@ static void on_detection(int i)
         return;
     }
 
+    if (counting()) {
+        count_hit(i, m.distance_mm);
+    }
+    if (!photos() || s_st.state == APP_STATE_SERIES) {
+        tof_clear(i);
+        publish_status();
+        return;
+    }
+
     triglog_add(LOG_ACCEPTED, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
     det_ser_params_t sp = ser_params();
     det_series_start(&s_series, &sp, now_ms(), (uint8_t)i, m.distance_mm);
@@ -479,6 +606,9 @@ static bool presence(uint8_t *sensor, uint16_t *dist)
             if (tof_read(i, &m) == ESP_OK && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
                 seen |= 1u << i;
                 d[i] = m.distance_mm;
+                if (counting()) {
+                    count_hit(i, m.distance_mm);
+                }
             }
             tof_clear(i);
         }
@@ -515,21 +645,11 @@ static void series_step(void)
         set_state(APP_STATE_READY);
         publish_status();
         break;
-    case SER_ACT_REBASELINE: {
-        /* unchanged object for stale_after_min -> it is the new background */
-        stop_all();
-        det_params_t p = det_params();
-        det_baseline_t b;
-        baseline_one(sensor, &p, &b);
-        portENTER_CRITICAL(&s_mux);
-        s_st.base[sensor] = b;
-        portEXIT_CRITICAL(&s_mux);
-        triglog_add(LOG_REBASELINE, sensor, b.kind, 0, b.d_low_mm, b.threshold_mm);
-        arm_all();
+    case SER_ACT_REBASELINE:
+        rebaseline(sensor);
         set_state(APP_STATE_READY);
         publish_status();
         break;
-    }
     case SER_ACT_NONE:
     default:
         break;
@@ -767,6 +887,20 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
     case APP_CMD_I2C_SCAN:
         tof_i2c_scan();
         return ESP_OK;
+    case APP_CMD_TIME_SET: {
+        uint32_t before = (uint32_t)wall_s();
+        uint32_t now = (uint32_t)c->arg0;
+        struct timeval tv = {.tv_sec = (time_t)now, .tv_usec = 0};
+        settimeofday(&tv, NULL);
+        s_calib_s += (int64_t)now - (int64_t)before; /* keep the baseline age */
+        ev_rec_t r = {.t_s = before, .type = EV_REC_SYNC, .v = now};
+        events_append(&r);
+        return ESP_OK;
+    }
+    case APP_CMD_EVENTS_CLEAR:
+        events_clear();
+        publish_status();
+        return ESP_OK;
     }
     return ESP_ERR_NOT_SUPPORTED;
 }
@@ -840,6 +974,10 @@ static int64_t next_deadline(void)
     if (s_st.state == APP_STATE_SERIES && s_series.next_ms < d) d = s_series.next_ms;
     if (s_st.state == APP_STATE_WALKTEST && s_walk_end_ms < d) d = s_walk_end_ms;
     if (s_cfg.keepalive_s > 0 && s_next_keepalive_ms < d) d = s_next_keepalive_ms;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        const det_track_t *t = &s_cnt.t[i];
+        if (t->active && t->last_ms + s_cfg.count_gap_ms < d) d = t->last_ms + s_cfg.count_gap_ms;
+    }
     return d;
 }
 
@@ -857,14 +995,22 @@ static void loop_once(void)
     const bool service = s_vbus_boot && !s_forced_field;
     int64_t now = now_ms();
 
-    if (s_st.state == APP_STATE_READY || s_st.state == APP_STATE_WALKTEST) {
+    const bool series = s_st.state == APP_STATE_SERIES;
+    if (s_st.state == APP_STATE_READY || s_st.state == APP_STATE_WALKTEST || (series && counting())) {
         for (int i = 0; i < BOARD_TOF_COUNT; i++) {
             if (armed(i) && tof_int_low(i)) {
                 on_detection(i);
-                if (s_st.state == APP_STATE_SERIES) {
-                    break;
+                if (!series && s_st.state == APP_STATE_SERIES) {
+                    break; /* series started: the photo path cleared all interrupts */
                 }
             }
+        }
+    }
+    if (det_count_active(&s_cnt)) {
+        det_ev_params_t ep = ev_params();
+        int done;
+        while ((done = det_count_due(&s_cnt, &ep, now_ms())) >= 0) {
+            count_finish(done);
         }
     }
     now = now_ms();
@@ -922,7 +1068,7 @@ static void loop_once(void)
 
     /* Field mode: light sleep until a sensor interrupt, button, USB or deadline. */
     power_wake_t w = {.button = true, .vbus = !s_forced_field && !power_vbus()};
-    if (s_st.state != APP_STATE_SERIES) {
+    if (s_st.state != APP_STATE_SERIES || counting()) {
         for (int i = 0; i < BOARD_TOF_COUNT; i++) {
             if (armed(i)) {
                 if (tof_int_low(i)) {
@@ -965,6 +1111,12 @@ void app_run(void)
 
     ESP_ERROR_CHECK(tof_init());
     factory_load();
+    events_init();
+    det_count_init(&s_cnt, (uint16_t)(events_last_group() + 1));
+    if (rr != ESP_RST_SW) { /* the device clock may have restarted at 0 */
+        ev_rec_t br = {.t_s = (uint32_t)wall_s(), .type = EV_REC_BOOT, .sensor = (uint8_t)rr};
+        events_append(&br);
+    }
 
     uint8_t present = 0;
     if (resume) {

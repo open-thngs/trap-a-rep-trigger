@@ -20,6 +20,8 @@ typedef enum {
     APP_CMD_SLEEP,      /* field mode even with USB connected (power measurement) */
     APP_CMD_LED,        /* arg0 color, arg1 ms */
     APP_CMD_I2C_SCAN,
+    APP_CMD_TIME_SET,     /* arg0: unix time (UTC) */
+    APP_CMD_EVENTS_CLEAR, /* erase the counting event store */
 } app_cmd_id_t;
 
 typedef struct {
@@ -44,6 +46,10 @@ typedef struct {
     float temp_c;
     float temp_base_c;
     uint32_t accepted, rejected, series;
+    uint8_t mode;       /* cfg_mode_t */
+    uint8_t active_mask; /* counting: sensors with an event in progress */
+    uint32_t counted;    /* counting: sensor events stored */
+    uint32_t animals;    /* counting: animals (neighbour events merged) */
 } app_status_t;
 
 void app_run(void);

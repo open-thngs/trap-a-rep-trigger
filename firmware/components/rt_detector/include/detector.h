@@ -95,3 +95,52 @@ void det_series_start(det_series_t *s, const det_ser_params_t *p, int64_t now_ms
 /* Called at next_ms with the result of a presence check. */
 det_ser_action_t det_series_check(det_series_t *s, const det_ser_params_t *p, int64_t now_ms, bool present,
                                   uint8_t sensor, uint16_t dist);
+
+/* ---- Counting: every sensor counts on its own ----
+ *
+ * A sensor event starts with a validated detection under that sensor and ends
+ * when that sensor has seen only the background for gap_ms. Events of
+ * neighbouring sensors (row 1-2-3-4) belong to the same animal ("group") if the
+ * neighbour sees it at the same moment (last detection <= merge_ms ago): a wide
+ * animal covering two sensors, or one walking along the row.
+ */
+
+#define DET_EV_SENSORS 4
+
+#define DET_EV_FLAG_STALE 0x01 /* unchanged object for stale_ms -> new background */
+#define DET_EV_FLAG_FIRST 0x02 /* first event of a new animal (group) */
+
+typedef struct {
+    uint32_t gap_ms;        /* sensor clear this long -> its event ends */
+    uint32_t merge_ms;      /* 0 = never merge neighbours */
+    uint32_t stale_ms;      /* 0 = disabled */
+    uint16_t stale_band_mm; /* "unchanged" = distance stays within this band */
+} det_ev_params_t;
+
+typedef struct {
+    bool active;
+    uint8_t flags;
+    uint16_t group;
+    int64_t start_ms;
+    int64_t last_ms;
+    uint16_t min_dist_mm;
+    uint16_t max_height_mm; /* ground - distance, 0 if the ground is unknown */
+    uint16_t hits;
+    int64_t still_since_ms;
+    uint16_t dmin, dmax;
+} det_track_t;
+
+typedef struct {
+    det_track_t t[DET_EV_SENSORS];
+    uint16_t next_group;
+} det_counter_t;
+
+void det_count_init(det_counter_t *c, uint16_t first_group);
+/* Validated detection on a sensor. Returns true if that sensor has seen an
+ * unchanged object for stale_ms (caller re-baselines it; reported once per window). */
+bool det_count_hit(det_counter_t *c, const det_ev_params_t *p, int64_t now_ms, uint8_t sensor, uint16_t dist,
+                   uint16_t ground_mm);
+/* Sensor whose event has ended (clear for gap_ms), or -1. Caller stores c->t[i] and calls det_count_done. */
+int det_count_due(const det_counter_t *c, const det_ev_params_t *p, int64_t now_ms);
+void det_count_done(det_counter_t *c, uint8_t sensor);
+bool det_count_active(const det_counter_t *c);

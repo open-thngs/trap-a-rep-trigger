@@ -173,3 +173,100 @@ det_ser_action_t det_series_check(det_series_t *s, const det_ser_params_t *p, in
     s->state = SER_PAUSED;
     return SER_ACT_NONE;
 }
+
+/* ---------------------------------------------------------------- counting */
+
+void det_count_init(det_counter_t *c, uint16_t first_group)
+{
+    memset(c, 0, sizeof(*c));
+    c->next_group = first_group;
+}
+
+bool det_count_hit(det_counter_t *c, const det_ev_params_t *p, int64_t now_ms, uint8_t sensor, uint16_t dist,
+                   uint16_t ground_mm)
+{
+    if (sensor >= DET_EV_SENSORS) {
+        return false;
+    }
+    det_track_t *t = &c->t[sensor];
+    if (!t->active) {
+        memset(t, 0, sizeof(*t));
+        t->active = true;
+        t->start_ms = now_ms;
+        t->min_dist_mm = dist;
+        t->still_since_ms = now_ms;
+        t->dmin = t->dmax = dist;
+        /* same animal as a neighbour that sees something right now? */
+        bool merged = false;
+        for (int d = -1; d <= 1 && p->merge_ms > 0; d += 2) {
+            int j = (int)sensor + d;
+            if (j < 0 || j >= DET_EV_SENSORS) {
+                continue;
+            }
+            const det_track_t *n = &c->t[j];
+            if (n->active && now_ms - n->last_ms <= (int64_t)p->merge_ms) {
+                t->group = n->group;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            t->group = c->next_group++;
+            t->flags |= DET_EV_FLAG_FIRST;
+        }
+    }
+    t->last_ms = now_ms;
+    if (t->hits < UINT16_MAX) {
+        t->hits++;
+    }
+    if (dist < t->min_dist_mm) {
+        t->min_dist_mm = dist;
+    }
+    if (ground_mm > dist && ground_mm - dist > t->max_height_mm) {
+        t->max_height_mm = (uint16_t)(ground_mm - dist);
+    }
+
+    /* standing still? */
+    uint16_t lo = dist < t->dmin ? dist : t->dmin;
+    uint16_t hi = dist > t->dmax ? dist : t->dmax;
+    if (hi - lo > p->stale_band_mm) {
+        t->still_since_ms = now_ms;
+        t->dmin = t->dmax = dist;
+    } else {
+        t->dmin = lo;
+        t->dmax = hi;
+    }
+    if (p->stale_ms > 0 && now_ms - t->still_since_ms >= (int64_t)p->stale_ms) {
+        t->flags |= DET_EV_FLAG_STALE;
+        t->still_since_ms = now_ms;
+        return true;
+    }
+    return false;
+}
+
+int det_count_due(const det_counter_t *c, const det_ev_params_t *p, int64_t now_ms)
+{
+    for (int i = 0; i < DET_EV_SENSORS; i++) {
+        if (c->t[i].active && now_ms - c->t[i].last_ms >= (int64_t)p->gap_ms) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void det_count_done(det_counter_t *c, uint8_t sensor)
+{
+    if (sensor < DET_EV_SENSORS) {
+        c->t[sensor].active = false;
+    }
+}
+
+bool det_count_active(const det_counter_t *c)
+{
+    for (int i = 0; i < DET_EV_SENSORS; i++) {
+        if (c->t[i].active) {
+            return true;
+        }
+    }
+    return false;
+}

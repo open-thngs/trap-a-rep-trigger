@@ -4,13 +4,16 @@
  * Service 0x7017
  *   0x7018 command (write, 1 byte): 0 trigger, 1 calibrate, 2 BLE off, 5 restart + setup, 6 walk test
  *   0x701C status  (read/notify):   [state, kind1, kind2, kind3, kind4,
- *                                    accepted u16 LE, rejected u16 LE, temp int8 (C)]
+ *                                    accepted u16 LE, rejected u16 LE, temp int8 (C),
+ *                                    sensor events u32 LE, animals u32 LE, mode, active sensor mask]
+ *   0x701E time    (read/write):    unix time (UTC) u32 LE, write sets the device clock
  *   0x701D config  (read/write):    sequence of [id, value_hi, value_lo] (u16 big endian)
  *                                    ids see config_table.c (0xA0..)
  */
 #include "ble.h"
 
 #include <string.h>
+#include <sys/time.h>
 
 #include "app.h"
 #include "esp_log.h"
@@ -28,6 +31,7 @@ static const char *DEVICE_NAME = "RepTrap";
 #define UUID_CMD 0x7018
 #define UUID_STATUS 0x701C
 #define UUID_CONFIG 0x701D
+#define UUID_TIME 0x701E
 
 static uint8_t s_own_addr_type;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
@@ -54,7 +58,13 @@ static size_t build_status(uint8_t *b)
     b[7] = rej & 0xFF;
     b[8] = rej >> 8;
     b[9] = (uint8_t)(int8_t)st.temp_c;
-    return 10;
+    for (int i = 0; i < 4; i++) {
+        b[10 + i] = (uint8_t)(st.counted >> (8 * i));
+        b[14 + i] = (uint8_t)(st.animals >> (8 * i));
+    }
+    b[18] = st.mode;
+    b[19] = st.active_mask;
+    return 20; /* fits a notification with the default MTU (23 - 3) */
 }
 
 static int on_cmd(uint8_t op)
@@ -101,9 +111,16 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
     uint16_t uuid = ble_uuid_u16(ctxt->chr->uuid);
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         if (uuid == UUID_STATUS) {
-            uint8_t b[16];
+            uint8_t b[24];
             size_t n = build_status(b);
             return os_mbuf_append(ctxt->om, b, n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        if (uuid == UUID_TIME) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            uint32_t t = (uint32_t)tv.tv_sec;
+            uint8_t b[4] = {(uint8_t)t, (uint8_t)(t >> 8), (uint8_t)(t >> 16), (uint8_t)(t >> 24)};
+            return os_mbuf_append(ctxt->om, b, sizeof(b)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         if (uuid == UUID_CONFIG) {
             app_config_t cfg;
@@ -131,6 +148,15 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
         if (uuid == UUID_CONFIG) {
             return on_config_write(b, len);
         }
+        if (uuid == UUID_TIME) {
+            if (len != 4) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            app_cmd_t c = {.id = APP_CMD_TIME_SET,
+                           .arg0 = (int32_t)((uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 |
+                                             (uint32_t)b[3] << 24)};
+            return app_command(&c, false) == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
     }
     return BLE_ATT_ERR_UNLIKELY;
 }
@@ -147,6 +173,9 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                  .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                  .val_handle = &s_status_handle},
                 {.uuid = BLE_UUID16_DECLARE(UUID_CONFIG),
+                 .access_cb = access_cb,
+                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
+                {.uuid = BLE_UUID16_DECLARE(UUID_TIME),
                  .access_cb = access_cb,
                  .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE},
                 {0},
@@ -264,7 +293,7 @@ void ble_notify_status(void)
     if (!s_started || !s_notify || s_conn == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
-    uint8_t b[16];
+    uint8_t b[24];
     size_t n = build_status(b);
     struct os_mbuf *om = ble_hs_mbuf_from_flat(b, (uint16_t)n);
     if (om) {

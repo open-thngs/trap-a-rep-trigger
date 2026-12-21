@@ -10,7 +10,13 @@
 
 typedef enum { PROFILE_ECO = 0, PROFILE_BALANCED = 1, PROFILE_FAST = 2, PROFILE_CUSTOM = 3 } cfg_profile_t;
 
+/* What a detection does: take photos, count events (no camera), or both. */
+typedef enum { MODE_PHOTO = 0, MODE_COUNT = 1, MODE_BOTH = 2 } cfg_mode_t;
+
 typedef struct {
+    int32_t mode;
+    int32_t count_gap_ms;
+    int32_t count_merge_ms;
     /* sensor (ULP mode) */
     int32_t profile;
     int32_t inter_measurement_ms;
@@ -63,7 +69,9 @@ const cfg_desc_t *cfg_find(const char *name);
 const cfg_desc_t *cfg_find_ble(uint8_t id);
 int32_t cfg_get(const app_config_t *c, const cfg_desc_t *d);
 /* Validates and sets a value. Setting "profile" applies its preset, setting a
- * preset parameter switches the profile to custom. Returns false if out of range. */
+ * preset parameter switches the profile to custom. Switching from photo to a
+ * counting mode while on "eco" selects "balanced" (counting needs more samples
+ * of fast animals). Returns false if out of range. */
 bool cfg_set(app_config_t *c, const cfg_desc_t *d, int32_t value);
 
 /* NVS persistence (ESP-IDF only) */

@@ -5,10 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "app.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "events.h"
 #include "led.h"
 #include "triglog.h"
 
@@ -39,13 +42,19 @@ static int cmd_status(int argc, char **argv)
     app_get_status(&st);
     app_get_config(&cfg);
     static const char *const profiles[] = {"eco", "balanced", "fast", "custom"};
-    printf("mode      %s\n", st.service_mode ? "service (USB)" : "field");
+    static const char *const modes[] = {"photo", "count", "both"};
+    printf("mode      %s, %s\n", st.service_mode ? "service (USB)" : "field", modes[st.mode % 3]);
     printf("state     %s\n", app_state_name(st.state));
     printf("profile   %s, interval %" PRId32 " ms, macro period %" PRId32 "\n",
            profiles[cfg.profile & 3], cfg.inter_measurement_ms, cfg.macro_period);
     printf("temp      %.1f C (calibrated at %.1f C)\n", st.temp_c, st.temp_base_c);
     printf("photos    %" PRIu32 " triggers, %" PRIu32 " series photos, %" PRIu32 " rejected\n", st.accepted,
            st.series, st.rejected);
+    printf("counted   %" PRIu32 " sensor events, %" PRIu32 " animals", st.counted, st.animals);
+    if (st.active_mask) {
+        printf(" (in progress at sensors 0x%x)", st.active_mask);
+    }
+    printf("\n");
     printf("sensors:\n");
     for (int i = 0; i < BOARD_TOF_COUNT; i++) {
         const det_baseline_t *b = &st.base[i];
@@ -197,6 +206,132 @@ static int cmd_log(int argc, char **argv)
     return 0;
 }
 
+/* ---------------------------------------------------------------- time */
+
+static void fmt_utc(uint32_t t, char *buf, size_t len)
+{
+    time_t tt = (time_t)t;
+    struct tm tm;
+    gmtime_r(&tt, &tm);
+    strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+static int cmd_time(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], "set") == 0) {
+        uint32_t t = (uint32_t)strtoul(argv[2], NULL, 10);
+        if (t < 1600000000u) {
+            printf("usage: time set <unix seconds UTC>\n"
+                   "  PowerShell: [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()   bash: date +%%s\n");
+            return 1;
+        }
+        if (run(APP_CMD_TIME_SET, (int32_t)t, 0) != 0) {
+            return 1;
+        }
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    char buf[32];
+    fmt_utc((uint32_t)tv.tv_sec, buf, sizeof(buf));
+    printf("%s (%lld)%s\n", buf, (long long)tv.tv_sec, tv.tv_sec < 1600000000 ? "  -> not set, use: time set <unix seconds>" : "");
+    return 0;
+}
+
+/* ---------------------------------------------------------------- counting events */
+
+#define MAX_REFS 256
+static ev_sync_t s_syncs[MAX_REFS];
+static uint32_t s_boots[MAX_REFS];
+
+/* Animal number of record i (FIRST records are numbered in storage order; a merged
+ * record belongs to the nearest FIRST record with the same group id). */
+static uint32_t animal_of(size_t i, size_t n, const ev_rec_t *r, uint32_t prefix_i)
+{
+    if (r->flags & EV_FLAG_FIRST) {
+        return prefix_i;
+    }
+    uint32_t back = 0, fwd = 0;
+    for (size_t k = 1; k <= 64; k++) {
+        ev_rec_t o;
+        if (i >= k && events_get(i - k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST)) {
+            if (o.group == r->group) return prefix_i - back;
+            back++;
+        }
+        if (i + k < n && events_get(i + k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST)) {
+            fwd++;
+            if (o.group == r->group) return prefix_i + fwd;
+        }
+    }
+    return 0; /* first record of the animal was overwritten */
+}
+
+static int events_csv(void)
+{
+    size_t n = events_count();
+    size_t ns = 0, nb = 0;
+    for (size_t i = 0; i < n; i++) { /* pass 1: time references */
+        ev_rec_t r;
+        if (!events_get(i, &r)) continue;
+        if (r.type == EV_REC_SYNC) {
+            if (ns == MAX_REFS) { memmove(s_syncs, s_syncs + 1, sizeof(s_syncs[0]) * (MAX_REFS - 1)); ns--; }
+            s_syncs[ns++] = (ev_sync_t){.idx = (uint32_t)i, .dev_s = r.t_s, .true_s = r.v};
+        } else if (r.type == EV_REC_BOOT) {
+            if (nb == MAX_REFS) { memmove(s_boots, s_boots + 1, sizeof(s_boots[0]) * (MAX_REFS - 1)); nb--; }
+            s_boots[nb++] = (uint32_t)i;
+        }
+    }
+    printf("nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale\n");
+    uint32_t nr = 0, firsts = 0;
+    for (size_t i = 0; i < n; i++) {
+        ev_rec_t r;
+        if (!events_get(i, &r) || r.type != EV_REC_EVENT) continue;
+        if (r.flags & EV_FLAG_FIRST) firsts++;
+        char ts[40] = "";
+        uint32_t t;
+        if (ev_true_time((uint32_t)i, r.t_s, s_syncs, ns, s_boots, nb, &t)) {
+            char base[32];
+            fmt_utc(t, base, sizeof(base));
+            base[strlen(base) - 1] = 0; /* drop Z, add hundredths */
+            snprintf(ts, sizeof(ts), "%s.%02uZ", base, r.start_cs);
+        }
+        uint32_t animal = animal_of(i, n, &r, firsts);
+        printf("%" PRIu32 ",%" PRIu32 ",%s,%" PRIu32 ".%02u,%u,%" PRIu32 ",%u,%u,%u\n", ++nr, animal, ts, r.t_s,
+               r.start_cs, r.sensor + 1, r.v, r.min_dist_mm, r.height_mm, (r.flags & DET_EV_FLAG_STALE) ? 1 : 0);
+    }
+    return 0;
+}
+
+static int cmd_events(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "csv") == 0) {
+        return events_csv();
+    }
+    if (argc >= 2 && strcmp(argv[1], "clear") == 0) {
+        return run(APP_CMD_EVENTS_CLEAR, 0, 0);
+    }
+    size_t n = events_count();
+    uint32_t syncs = 0, boots = 0;
+    for (size_t i = 0; i < n; i++) {
+        ev_rec_t r;
+        if (events_get(i, &r)) {
+            syncs += r.type == EV_REC_SYNC;
+            boots += r.type == EV_REC_BOOT;
+        }
+    }
+    uint32_t per[BOARD_TOF_COUNT] = {0};
+    for (size_t i = 0; i < n; i++) {
+        ev_rec_t r;
+        if (events_get(i, &r) && r.type == EV_REC_EVENT && r.sensor < BOARD_TOF_COUNT) per[r.sensor]++;
+    }
+    printf("%" PRIu32 " animals, %" PRIu32 " sensor events (sensor 1-4: %" PRIu32 " / %" PRIu32 " / %" PRIu32
+           " / %" PRIu32 ")\n",
+           events_animals(), events_counted(), per[0], per[1], per[2], per[3]);
+    printf("%u of %u records used, %" PRIu32 " time syncs, %" PRIu32 " power-ons\n", (unsigned)n,
+           (unsigned)events_capacity(), syncs, boots);
+    printf("events csv = export, events clear = erase. Set the time before reading out: time set <unix seconds>\n");
+    return 0;
+}
+
 /* ---------------------------------------------------------------- registration */
 
 void cmds_start(void)
@@ -226,6 +361,9 @@ void cmds_start(void)
         {.command = "config", .help = "show / change settings", .hint = "[get [name] | set <name> <value> | reset]",
          .func = cmd_config},
         {.command = "log", .help = "trigger log", .hint = "[show [n] | clear]", .func = cmd_log},
+        {.command = "events", .help = "counting mode: stored events", .hint = "[csv | clear]", .func = cmd_events},
+        {.command = "time", .help = "show / set the device clock (UTC)", .hint = "[set <unix seconds>]",
+         .func = cmd_time},
         {.command = "led", .help = "test the LED", .hint = "<color> [ms]", .func = cmd_led},
         {.command = "sleep", .help = "field mode (light sleep) although USB is connected", .func = cmd_sleep},
         {.command = "reboot", .help = "restart with full setup", .func = cmd_reboot},

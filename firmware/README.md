@@ -4,8 +4,15 @@ Native ESP-IDF firmware (C17) for the RepTrap PCB (ESP32-S3-WROOM-1, 4× VL53L4C
 It replaces the Toit firmware in `src/toit`; that code is kept only as a reference.
 
 The device hangs **above a spot and looks down**. Each of the 4 time-of-flight sensors
-learns its own background. When something gets closer than the background, the camera
-is triggered. Photos continue as a series as long as the animal stays.
+learns its own background and reacts when something gets closer than that background.
+
+Two use cases, selected with `config set mode <n>`:
+
+| mode | what happens on a detection |
+|---|---|
+| `0` photo (default) | the camera is triggered; photos continue as a series as long as the animal stays |
+| `1` count | no camera: every event is counted and stored with time, duration, sensors and height |
+| `2` both | counts and takes photos |
 
 ## Build
 
@@ -100,6 +107,42 @@ Far away, the margin grows with the noise.
    recalibrated. ST recommends this for ΔT > 8 °C. Sensors that currently see something keep
    their baseline.
 
+### Counting mode
+
+- **Every sensor counts on its own.** A sensor event starts with a confirmed detection
+  under that sensor and ends when that sensor has seen only the background for
+  `count_gap_ms` (default 1 s). Two small frogs under sensor 1 and sensor 3 are two events.
+- **Animal wider than one sensor:** the sensors form a row 1-2-3-4. If a sensor event
+  starts while a direct neighbour sees something at the same moment (within
+  `count_merge_ms`, default 300 ms), both belong to the same animal. This covers a wide
+  animal covering two sensors, and one that walks along the row.
+  - Limitation: two animals under neighbouring sensors at exactly the same time are merged.
+  - Every sensor event is stored anyway, so both numbers are available (`sensor events`
+    and `animals`). Use `count_merge_ms 0` to never merge.
+- The sensors only look down, so there is no direction.
+- An object that stays unchanged for `stale_after_min` becomes the new background of that
+  sensor. The event is marked `stale=1` so it can be filtered out.
+- Fast animals need more samples. Switching from photo to a counting mode while on `eco`
+  selects `balanced` (50 ms).
+- Events are stored on their own flash partition: 16 bytes each, written immediately,
+  about 130 000 events. When it is full, the oldest are overwritten.
+- **Time:** there is no clock crystal. Set the time with `time set <unix seconds>` (or by
+  BLE `0x701E`) when installing **and again before reading out**. The export then corrects
+  the drift of the internal clock linearly between the two settings. After a power-off the
+  clock restarts at 0; events of that period get times only after the next `time set`.
+- **Read out:** `events` prints a summary, `events csv` the list (one line per sensor event):
+
+```
+nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale
+1,1,2026-12-21T16:05:12.34Z,1797869112.34,2,1450,212,48,0
+2,1,2026-12-21T16:05:12.38Z,1797869112.38,3,1210,220,40,0
+3,2,2026-12-21T16:07:40.02Z,1797869260.02,1,800,236,24,0
+```
+
+  `animal` = animal number (merged neighbour events share it), `height_mm` = background −
+  closest distance (0 if the sensor saw no ground, max 255). Lines are in the order the
+  events ended. `events clear` erases the store.
+
 ### Speed profiles
 
 | profile | interval | current (4 sensors, estimate) | 3000 mAh |
@@ -128,6 +171,8 @@ config [get [name]]           list settings with range and help
 config set <name> <value>     change (saved in NVS, sensor parameters trigger a recalibration)
 config reset                  defaults
 log [show [n]] | log clear    event log (accepted / rejected with reason / series / calibrations / drift)
+events [csv | clear]          counting mode: summary, CSV export, erase
+time [set <unix seconds>]     device clock (UTC); PowerShell: [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 led <color> [ms]              LED test
 sleep                         field mode with USB connected
 reboot                        restart with full setup
@@ -140,8 +185,9 @@ Device name `RepTrap`, service `0x7017`. All values are bytes, not strings.
 | Characteristic | Access | Format |
 |---|---|---|
 | `0x7018` command | write | 1 byte: `0` trigger, `1` calibrate (with countdown), `2` BLE off, `5` restart + setup, `6` walk test |
-| `0x701C` status | read / notify | `[state, kind1, kind2, kind3, kind4, accepted u16 LE, rejected u16 LE, temp °C int8]` |
+| `0x701C` status | read / notify | `[state, kind1, kind2, kind3, kind4, accepted u16 LE, rejected u16 LE, temp °C int8, sensor events u32 LE, animals u32 LE, mode, active sensor mask]` (20 bytes) |
 | `0x701D` config | read / write | sequence of `[id, value_hi, value_lo]` (u16 big endian) |
+| `0x701E` time | read / write | unix time (UTC) u32 LE; writing sets the device clock |
 
 - State values: `0` ready, `1` calibrating, `2` series, `3` walk test.
 - Kind values: `0` none, `1` ground, `2` open, `3` edge, `4` unstable, `5` blocked.
@@ -163,6 +209,8 @@ Config ids (see `components/rt_config/config_table.c`):
 | AA | stale_after_min | B7 | temp_delta_c |
 | AB | focus_lead_ms | B8 | walktest_cam |
 | AC | shutter_pulse_ms | B9 | keepalive_s |
+| BA | mode | BB | count_gap_ms |
+| BC | count_merge_ms | | |
 
 ## Code structure
 
@@ -175,6 +223,7 @@ components/
   rt_detector        hardware independent logic (baseline classification, series) – host tested
   rt_config          parameters with ranges, NVS
   rt_triglog         event log (RAM ring, flushed to NVS in batches)
+  rt_events          counting mode event store (own flash partition) + time correction
   rt_camera rt_led rt_power
 test/host            unit tests (gcc)
 ```
