@@ -11,6 +11,7 @@
 #include "app.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "events.h"
 #include "led.h"
 #include "triglog.h"
@@ -291,33 +292,64 @@ static int cmd_time(int argc, char **argv)
 static ev_sync_t s_syncs[MAX_REFS];
 static uint32_t s_boots[MAX_REFS];
 
-/* Animal number of record i (FIRST records are numbered in storage order; a merged
- * record belongs to the nearest FIRST record with the same group id). */
-static uint32_t animal_of(size_t i, size_t n, const ev_rec_t *r, uint32_t prefix_i)
+static void device_id(char *buf, size_t len)
+{
+    uint8_t m[6] = {0};
+    esp_efuse_mac_get_default(m);
+    snprintf(buf, len, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+/* Animal of record i = record number of its FIRST record (the nearest FIRST record with
+ * the same group id; records are stored when an event ends, so it may come later). */
+static uint32_t animal_of(size_t i, size_t n, const ev_rec_t *r)
 {
     if (r->flags & EV_FLAG_FIRST) {
-        return prefix_i;
+        return events_nr(i);
     }
-    uint32_t back = 0, fwd = 0;
     for (size_t k = 1; k <= 64; k++) {
         ev_rec_t o;
-        if (i >= k && events_get(i - k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST)) {
-            if (o.group == r->group) return prefix_i - back;
-            back++;
+        if (i >= k && events_get(i - k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST) &&
+            o.group == r->group) {
+            return events_nr(i - k);
         }
-        if (i + k < n && events_get(i + k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST)) {
-            fwd++;
-            if (o.group == r->group) return prefix_i + fwd;
+        if (i + k < n && events_get(i + k, &o) && o.type == EV_REC_EVENT && (o.flags & EV_FLAG_FIRST) &&
+            o.group == r->group) {
+            return events_nr(i + k);
         }
     }
     return 0; /* first record of the animal was overwritten */
 }
 
-static int events_csv(void)
+typedef struct {
+    uint32_t first, last, mark, lost, new_events, new_animals;
+} ev_info_t;
+
+static ev_info_t info(void)
+{
+    ev_info_t in = {.mark = events_mark()};
+    size_t n = events_count();
+    if (n == 0) {
+        return in;
+    }
+    in.first = events_nr(0);
+    in.last = events_nr(n - 1);
+    /* records between the last export and the oldest stored one were overwritten */
+    in.lost = in.first > in.mark + 1 ? in.first - in.mark - 1 : 0;
+    for (size_t i = 0; i < n; i++) {
+        ev_rec_t r;
+        if (events_nr(i) > in.mark && events_get(i, &r) && r.type == EV_REC_EVENT) {
+            in.new_events++;
+            in.new_animals += (r.flags & EV_FLAG_FIRST) ? 1 : 0;
+        }
+    }
+    return in;
+}
+
+static int events_csv(bool only_new)
 {
     size_t n = events_count();
     size_t ns = 0, nb = 0;
-    for (size_t i = 0; i < n; i++) { /* pass 1: time references */
+    for (size_t i = 0; i < n; i++) { /* pass 1: time references (also before the exported range) */
         ev_rec_t r;
         if (!events_get(i, &r)) continue;
         if (r.type == EV_REC_SYNC) {
@@ -328,12 +360,14 @@ static int events_csv(void)
             s_boots[nb++] = (uint32_t)i;
         }
     }
-    printf("nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale\n");
-    uint32_t nr = 0, firsts = 0;
+    uint32_t from = only_new ? events_mark() : 0;
+    char dev[20];
+    device_id(dev, sizeof(dev));
+    printf("device,nr,animal,first,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale\n");
     for (size_t i = 0; i < n; i++) {
         ev_rec_t r;
-        if (!events_get(i, &r) || r.type != EV_REC_EVENT) continue;
-        if (r.flags & EV_FLAG_FIRST) firsts++;
+        uint32_t nr = events_nr(i);
+        if (nr <= from || !events_get(i, &r) || r.type != EV_REC_EVENT) continue;
         char ts[40] = "";
         uint32_t t;
         if (ev_true_time((uint32_t)i, r.t_s, s_syncs, ns, s_boots, nb, &t)) {
@@ -342,9 +376,9 @@ static int events_csv(void)
             base[strlen(base) - 1] = 0; /* drop Z, add hundredths */
             snprintf(ts, sizeof(ts), "%s.%02uZ", base, r.start_cs);
         }
-        uint32_t animal = animal_of(i, n, &r, firsts);
-        printf("%" PRIu32 ",%" PRIu32 ",%s,%" PRIu32 ".%02u,%u,%" PRIu32 ",%u,%u,%u\n", ++nr, animal, ts, r.t_s,
-               r.start_cs, r.sensor + 1, r.v, r.min_dist_mm, r.height_mm, (r.flags & DET_EV_FLAG_STALE) ? 1 : 0);
+        printf("%s,%" PRIu32 ",%" PRIu32 ",%u,%s,%" PRIu32 ".%02u,%u,%" PRIu32 ",%u,%u,%u\n", dev, nr,
+               animal_of(i, n, &r), (r.flags & EV_FLAG_FIRST) ? 1 : 0, ts, r.t_s, r.start_cs, r.sensor + 1, r.v,
+               r.min_dist_mm, r.height_mm, (r.flags & DET_EV_FLAG_STALE) ? 1 : 0);
     }
     return 0;
 }
@@ -352,31 +386,58 @@ static int events_csv(void)
 static int cmd_events(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "csv") == 0) {
-        return events_csv();
+        return events_csv(argc >= 3 && strcmp(argv[2], "new") == 0);
     }
     if (argc >= 2 && strcmp(argv[1], "clear") == 0) {
         return run(APP_CMD_EVENTS_CLEAR, 0, 0);
     }
+    if (argc >= 2 && strcmp(argv[1], "info") == 0) { /* one line for tools */
+        ev_info_t in = info();
+        char dev[20];
+        device_id(dev, sizeof(dev));
+        printf("events info: device=%s first=%" PRIu32 " last=%" PRIu32 " mark=%" PRIu32 " lost=%" PRIu32
+               " new_events=%" PRIu32 " new_animals=%" PRIu32 "\n",
+               dev, in.first, in.last, in.mark, in.lost, in.new_events, in.new_animals);
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "mark") == 0) {
+        if (argc >= 3) {
+            uint32_t nr = (uint32_t)strtoul(argv[2], NULL, 10);
+            size_t n = events_count();
+            if (n == 0 || nr > events_nr(n - 1)) {
+                printf("error: record %" PRIu32 " does not exist yet\n", nr);
+                return 1;
+            }
+            if (events_set_mark(nr) != 0) {
+                printf("error: cannot store the mark\n");
+                return 1;
+            }
+        }
+        printf("exported up to record %" PRIu32 "\n", events_mark());
+        return 0;
+    }
     size_t n = events_count();
     uint32_t syncs = 0, boots = 0;
-    for (size_t i = 0; i < n; i++) {
-        ev_rec_t r;
-        if (events_get(i, &r)) {
-            syncs += r.type == EV_REC_SYNC;
-            boots += r.type == EV_REC_BOOT;
-        }
-    }
     uint32_t per[BOARD_TOF_COUNT] = {0};
     for (size_t i = 0; i < n; i++) {
         ev_rec_t r;
-        if (events_get(i, &r) && r.type == EV_REC_EVENT && r.sensor < BOARD_TOF_COUNT) per[r.sensor]++;
+        if (!events_get(i, &r)) continue;
+        syncs += r.type == EV_REC_SYNC;
+        boots += r.type == EV_REC_BOOT;
+        if (r.type == EV_REC_EVENT && r.sensor < BOARD_TOF_COUNT) per[r.sensor]++;
     }
-    printf("%" PRIu32 " animals, %" PRIu32 " sensor events (sensor 1-4: %" PRIu32 " / %" PRIu32 " / %" PRIu32
+    ev_info_t in = info();
+    printf("%" PRIu32 " animals, %" PRIu32 " sensor events stored (sensor 1-4: %" PRIu32 " / %" PRIu32 " / %" PRIu32
            " / %" PRIu32 ")\n",
            events_animals(), events_counted(), per[0], per[1], per[2], per[3]);
-    printf("%u of %u records used, %" PRIu32 " time syncs, %" PRIu32 " power-ons\n", (unsigned)n,
+    printf("not exported yet: %" PRIu32 " animals, %" PRIu32 " sensor events", in.new_animals, in.new_events);
+    if (in.lost) {
+        printf(" - %" PRIu32 " records were overwritten before they were exported", in.lost);
+    }
+    printf("\n%u of %u records used, %" PRIu32 " time syncs, %" PRIu32 " power-ons\n", (unsigned)n,
            (unsigned)events_capacity(), syncs, boots);
-    printf("events csv = export, events clear = erase. Set the time before reading out: time set <unix seconds>\n");
+    printf("events csv [new] = export all / not yet exported, events mark <nr> = exported up to nr,\n"
+           "events clear = erase. Set the time before reading out: time set <unix seconds>\n");
     return 0;
 }
 
@@ -412,7 +473,8 @@ void cmds_start(void)
         {.command = "config", .help = "show / change settings", .hint = "[get [name] | set <name> <value> | reset]",
          .func = cmd_config},
         {.command = "log", .help = "trigger log", .hint = "[show [n] | clear]", .func = cmd_log},
-        {.command = "events", .help = "counting mode: stored events", .hint = "[csv | clear]", .func = cmd_events},
+        {.command = "events", .help = "counting mode: stored events",
+         .hint = "[csv [new] | info | mark [nr] | clear]", .func = cmd_events},
         {.command = "time", .help = "show / set the device clock (UTC)", .hint = "[set <unix seconds>]",
          .func = cmd_time},
         {.command = "led", .help = "test the LED", .hint = "<color> [ms]", .func = cmd_led},

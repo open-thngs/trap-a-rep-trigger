@@ -8,13 +8,14 @@ Examples:
   reptrap status
   reptrap mode count
   reptrap time sync
-  reptrap events export counts.csv
+  reptrap events export            (only new events since the last export)
   reptrap factory-cal
   reptrap walktest 120
   reptrap shell
 """
 import argparse
 import csv
+import os
 import re
 import statistics
 import sys
@@ -35,8 +36,10 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ESP_LOG = re.compile(r"^[IWE] \(\d+\) \w+:")  # firmware log lines, e.g. "I (1949) tof: ..."
 MODES = ["photo", "count", "both"]
 TOF_ROW = re.compile(r"^\s+([1-4])\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+\((\d+)\)", re.M)
-CSV_HEADER = "nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale"
-CSV_ROW = re.compile(r"^\d+,\d+,[0-9T:.\-Z]*,\d+\.\d\d,[1-4],\d+,\d+,\d+,[01]$")
+CSV_HEADER = "device,nr,animal,first,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale"
+CSV_ROW = re.compile(r"^[0-9a-f:]{17},\d+,\d+,[01],[0-9T:.\-Z]*,\d+\.\d\d,[1-4],\d+,\d+,\d+,[01]$")
+OLD_HEADER = "nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale"  # firmware before 2026-12
+OLD_ROW = re.compile(r"^\d+,\d+,[0-9T:.\-Z]*,\d+\.\d\d,[1-4],\d+,\d+,\d+,[01]$")
 
 
 class DeviceError(Exception):
@@ -84,7 +87,7 @@ class Device:
         self.s.close()
 
     def read(self):
-        d = self.s.read(4096)
+        d = self.s.read(self.s.in_waiting or 1)
         return ANSI.sub("", d.decode("utf-8", "replace")).replace("\r", "") if d else ""
 
     def drain(self, quiet=0.15):
@@ -102,7 +105,7 @@ class Device:
         self.s.write((line + "\r").encode())
         buf = ""
         start = -1
-        delivered = 0
+        pos = scan = 0
         deadline = time.time() + timeout
         while True:
             d = self.read()
@@ -112,19 +115,20 @@ class Device:
                 deadline = max(deadline, now + 5.0)
             if start < 0:
                 i = buf.find(line)
-                if i >= 0 and buf.find("\n", i) >= 0:
-                    start = buf.find("\n", i) + 1
-            if start >= 0:
-                body = buf[start:]
-                p = body.find(PROMPT)
-                complete = body[:p] if p >= 0 else body[: body.rfind("\n") + 1]
-                if on_line:
-                    for ln in complete[delivered:].splitlines():
+                j = buf.find("\n", i) if i >= 0 else -1
+                if j >= 0:
+                    start = pos = scan = j + 1
+            if start >= 0 and d:
+                p = buf.find(PROMPT, max(start, scan - len(PROMPT)))
+                scan = len(buf)
+                end = p if p >= 0 else buf.rfind("\n", pos) + 1
+                if on_line and end > pos:
+                    for ln in buf[pos:end].splitlines():
                         if logs or not ESP_LOG.match(ln):
                             on_line(ln)
-                    delivered = len(complete)
+                    pos = end
                 if p >= 0:
-                    out = body[:p]
+                    out = buf[start:p]
                     break
             if now > deadline:
                 raise DeviceError(f"no answer to '{line}' (device busy or not a RepTrap?)")
@@ -318,23 +322,79 @@ def c_events(dev, a):
             dev.cmd("events clear", timeout=120)
             print("event store erased")
     elif a.action == "export":
-        if not a.file:
-            raise DeviceError("usage: reptrap events export <file.csv>")
-        if not a.no_sync:
-            now, _ = time_sync(dev)
-            print(f"device clock synced ({fmt_utc(now)}), drift is corrected in the export")
-        out = dev.cmd("events csv", timeout=60)
-        rows = [l for l in out.splitlines() if CSV_ROW.match(l)]
-        with open(a.file, "w", newline="", encoding="utf-8") as f:
-            f.write(CSV_HEADER + "\n")
-            for r in rows:
-                f.write(r + "\n")
-        parsed = list(csv.DictReader([CSV_HEADER] + rows))
-        animals = {r["animal"] for r in parsed if r["animal"] != "0"}
-        untimed = sum(1 for r in parsed if not r["start_utc"])
-        print(f"{len(parsed)} sensor events, {len(animals)} animals -> {a.file}")
-        if untimed:
-            print(f"warning: {untimed} events have no time (the clock was not set during that period)")
+        export_events(dev, a)
+
+
+def events_info(dev):
+    """Parses 'events info'; None with firmware that has no incremental export."""
+    m = re.search(r"events info: (.*)", dev.cmd("events info", timeout=60))
+    if not m:
+        return None
+    kv = dict(x.split("=", 1) for x in m.group(1).split())
+    return {k: (v if k == "device" else int(v)) for k, v in kv.items()}
+
+
+def unique_name(name):
+    if not os.path.exists(name):
+        return name
+    base, ext = os.path.splitext(name)
+    k = 2
+    while os.path.exists(f"{base}_{k}{ext}"):
+        k += 1
+    return f"{base}_{k}{ext}"
+
+
+def export_events(dev, a):
+    info = events_info(dev)
+    if info is None:
+        print("note: the device firmware has no incremental export yet, exporting everything")
+    elif not a.all:
+        if info["lost"]:
+            print(f"WARNING: {info['lost']} records since the last export were overwritten before they were exported "
+                  "(the event store was full). Export more often.")
+        if info["new_events"] == 0:
+            print(f"no new events since the last export (up to record {info['mark']}). "
+                  "Use --all to export everything stored.")
+            return
+    if not a.no_sync:
+        now, _ = time_sync(dev)
+        print(f"device clock synced ({fmt_utc(now)}), drift is corrected in the export")
+    only_new = info is not None and not a.all
+    out = dev.cmd("events csv new" if only_new else "events csv", timeout=60)
+    if info is None:
+        header, rows = OLD_HEADER, [l for l in out.splitlines() if OLD_ROW.match(l)]
+    else:
+        header, rows = CSV_HEADER, [l for l in out.splitlines() if CSV_ROW.match(l)]
+    parsed = list(csv.DictReader([header] + rows))
+    if a.file:
+        name = a.file
+    else:
+        dev_id = (info or {}).get("device", "device").replace(":", "")
+        name = unique_name(f"reptrap_{dev_id}_{datetime.now():%Y-%m-%d_%H%M}{'_all' if a.all else ''}.csv")
+    with open(name, "w", newline="", encoding="utf-8") as f:
+        f.write(header + "\n")
+        for r in rows:
+            f.write(r + "\n")
+    if info is not None and parsed:
+        last = max(int(r["nr"]) for r in parsed)
+        if last > info["mark"]:
+            dev.cmd(f"events mark {last}")  # only after the file is written
+    times = sorted(r["start_utc"] for r in parsed if r["start_utc"])
+    if info is None:
+        animals = len({r["animal"] for r in parsed if r["animal"] != "0"})
+        cont = 0
+    else:
+        # animal 0: its first event was overwritten, each such event counts on its own
+        animals = sum(1 for r in parsed if r["first"] == "1" or r["animal"] == "0")
+        firsts = {r["animal"] for r in parsed if r["first"] == "1"}
+        cont = len({r["animal"] for r in parsed if r["animal"] not in firsts and r["animal"] != "0"})
+    span = f", {times[0][:19].replace('T', ' ')} to {times[-1][:19].replace('T', ' ')} UTC" if times else ""
+    print(f"{len(parsed)} sensor events, {animals} animals{span} -> {name}")
+    if cont:
+        print(f"  {cont} animal(s) started before this export (counted in the previous file)")
+    untimed = sum(1 for r in parsed if not r["start_utc"])
+    if untimed:
+        print(f"warning: {untimed} events have no time (the clock was not set during that period)")
 
 
 def c_log(dev, a):
@@ -459,7 +519,8 @@ def build_parser():
     sp.add_argument("action", nargs="?", choices=["sync"])
     sp = add("events", c_events, "counting mode: summary, export to CSV, clear")
     sp.add_argument("action", nargs="?", choices=["export", "clear"])
-    sp.add_argument("file", nargs="?")
+    sp.add_argument("file", nargs="?", help="export: file name (default: reptrap_<device>_<date>_<time>.csv)")
+    sp.add_argument("--all", action="store_true", help="export everything stored, not only what is new")
     sp.add_argument("--no-sync", action="store_true", help="export without setting the clock first")
     sp.add_argument("-y", "--yes", action="store_true")
     sp = add("log", c_log, "trigger log (photo mode)")

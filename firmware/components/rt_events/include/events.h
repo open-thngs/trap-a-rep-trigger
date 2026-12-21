@@ -62,4 +62,10 @@ uint32_t events_counted(void); /* EVENT records stored (sensor events) */
 uint32_t events_animals(void); /* EVENT records that started a new animal */
 uint8_t events_last_group(void);
 bool events_get(size_t idx, ev_rec_t *r); /* 0 = oldest */
-int events_clear(void);
+/* Stable record number (1-based) of the record at idx. It keeps counting when the ring
+ * drops its oldest sector and after events_clear(), so it identifies a record across exports. */
+uint32_t events_nr(size_t idx);
+/* Export mark (NVS): number of the last record already exported, 0 = never exported. */
+uint32_t events_mark(void);
+int events_set_mark(uint32_t nr);
+int events_clear(void); /* numbering and export mark continue */

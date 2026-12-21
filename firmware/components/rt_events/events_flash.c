@@ -4,6 +4,7 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "nvs.h"
 
 static const char *TAG = "events";
 
@@ -199,6 +200,37 @@ bool events_get(size_t idx, ev_rec_t *r)
     return esp_partition_read(s_part, sec_addr(sec) + slot * sizeof(ev_rec_t), r, sizeof(*r)) == ESP_OK;
 }
 
+uint32_t events_nr(size_t idx)
+{
+    /* sector seq starts at 1 and every sector but the newest is full */
+    return (s_seq - s_used) * (uint32_t)PER_SECTOR + (uint32_t)idx + 1;
+}
+
+uint32_t events_mark(void)
+{
+    nvs_handle_t h;
+    uint32_t v = 0;
+    if (nvs_open("events", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u32(h, "mark", &v);
+        nvs_close(h);
+    }
+    return v;
+}
+
+int events_set_mark(uint32_t nr)
+{
+    nvs_handle_t h;
+    if (nvs_open("events", NVS_READWRITE, &h) != ESP_OK) {
+        return -1;
+    }
+    esp_err_t err = nvs_set_u32(h, "mark", nr);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err == ESP_OK ? 0 : -1;
+}
+
 int events_clear(void)
 {
     if (!s_part) {
@@ -207,10 +239,16 @@ int events_clear(void)
     for (uint32_t i = 0; i < s_used; i++) { /* only the used sectors, the rest has no valid header */
         esp_partition_erase_range(s_part, sec_addr((s_oldest + i) % s_nsec), SECTOR);
     }
+    /* the sequence continues, so record numbers stay unique across a clear */
     s_oldest = 0;
     s_used = 1;
     s_fill = 0;
-    s_seq = 1;
+    s_seq++;
     s_counted = s_animals = 0;
+    /* erased on purpose: do not report the erased records as "overwritten before export" */
+    uint32_t last_before = (s_seq - 1) * (uint32_t)PER_SECTOR;
+    if (events_mark() < last_before) {
+        events_set_mark(last_before);
+    }
     return start_sector(0, s_seq);
 }

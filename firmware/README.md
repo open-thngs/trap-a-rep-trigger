@@ -133,15 +133,27 @@ Far away, the margin grows with the noise.
 - **Read out:** `events` prints a summary, `events csv` the list (one line per sensor event):
 
 ```
-nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale
-1,1,2026-12-21T16:05:12.34Z,1797869112.34,2,1450,212,48,0
-2,1,2026-12-21T16:05:12.38Z,1797869112.38,3,1210,220,40,0
-3,2,2026-12-21T16:07:40.02Z,1797869260.02,1,800,236,24,0
+device,nr,animal,first,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale
+dc:54:75:f1:df:44,1,1,1,2026-12-21T16:05:12.34Z,1797869112.34,2,1450,212,48,0
+dc:54:75:f1:df:44,2,1,0,2026-12-21T16:05:12.38Z,1797869112.38,3,1210,220,40,0
+dc:54:75:f1:df:44,3,3,1,2026-12-21T16:07:40.02Z,1797869260.02,1,800,236,24,0
 ```
 
-  `animal` = animal number (merged neighbour events share it), `height_mm` = background −
-  closest distance (0 if the sensor saw no ground, max 255). Lines are in the order the
-  events ended. `events clear` erases the store.
+  - `device` = MAC address of the device.
+  - `nr` = record number. It never changes, also not when old records are overwritten or after
+    `events clear`, so the same event has the same number in every export.
+  - `animal` = `nr` of the animal's first event; merged neighbour events share it. `first` = 1 on
+    that first event. If the first event was overwritten already, `animal` is 0.
+  - `height_mm` = background − closest distance (0 if the sensor saw no ground, max 255).
+  - Lines are in the order the events ended.
+- **Incremental export:** the device remembers up to which `nr` it was exported (in NVS, the
+  "export mark"). `events csv new` lists only the events after the mark, `events mark <nr>` sets
+  it (the PC tool does this only after the file is saved). `events info` prints first, last
+  and mark, and how many records were overwritten before they were exported (`lost`).
+  An animal can span two exports: its first event is in the earlier file (`first` = 1), the
+  rest in the later one.
+- `events clear` erases the store. The numbering continues, and the erased events do not count
+  as lost.
 
 ### Speed profiles
 
@@ -182,7 +194,8 @@ reptrap factory-cal [--no-glass]      guided offset + cover glass crosstalk cali
 reptrap factory-cal --show | --clear  stored calibration values
 reptrap time [sync]                   device clock vs PC / set it from the PC
 reptrap events                        counting mode summary
-reptrap events export file.csv        sync the clock, then save the CSV (drift corrected)
+reptrap events export [file.csv]      sync the clock, save the events since the last export
+reptrap events export --all [file]    everything stored, also what was exported before
 reptrap events clear                  erase the event store (asks first)
 reptrap config [get [name]]           settings
 reptrap config set <name> <value> ... change settings (mode also takes photo/count/both)
@@ -194,6 +207,12 @@ reptrap raw <console command>         send any console command
 
 With several devices connected, choose one with `--port COM5` or `--device dc:54:75:f1:df:44`.
 Close other serial monitors first; only one program can use the port.
+
+`events export` without a file name writes `reptrap_<mac>_<date>_<time>.csv` in the current
+folder. Only after the file is written does the device move its export mark, so an interrupted
+export is simply repeated next time. If there is nothing new, no file is written. If the store
+overwrote events before they were exported (it holds about 130 000), the tool warns how many are
+missing. Keep all export files: together they are the complete record.
 
 ## Console (USB)
 
@@ -215,7 +234,9 @@ config [get [name]]           list settings with range and help
 config set <name> <value>     change (saved in NVS, sensor parameters trigger a recalibration)
 config reset                  defaults
 log [show [n]] | log clear    event log (accepted / rejected with reason / series / calibrations / drift)
-events [csv | clear]          counting mode: summary, CSV export, erase
+events [csv [new] | info | mark [nr] | clear]
+                              counting mode: summary, CSV (all / since the export mark),
+                              store and export state, set the export mark, erase
 time [set <unix seconds>]     device clock (UTC); PowerShell: [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 led <color> [ms]              LED test
 sleep                         field mode with USB connected
