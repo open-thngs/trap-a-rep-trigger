@@ -54,7 +54,7 @@ Do not hold BOOT during a reset otherwise. GPIO0 is a strapping pin.
 | yellow | measuring the background (one sensor at a time) |
 | 4 blinks, one per sensor | result per sensor, see below |
 | blue blinks | number of photos since start (max 10) |
-| walk test (`walktest_s`, default 60 s) | each detection flashes **blue**, no photo (configurable) |
+| walk test (`walktest_s`, default 60 s) | LED is on while a sensor sees something: 1 red, 2 green, 3 blue, 4 yellow, several white. No photo (configurable) |
 | 2× green | armed |
 
 Result colors per sensor:
@@ -165,7 +165,7 @@ i2c_scan                      expect 0x14 0x1e 0x28 0x32
 tof [n] [sensor]              live distance/status/sigma/signal/ambient
 calibrate [-c]                new baseline (-c: with countdown)
 factory_cal [mm]              offset/crosstalk calibration, target at mm (default 100) in front of all sensors
-walktest [s]                  walk test
+walktest [s | stop]           live view: LED on while a sensor detects (every single measurement, no confirmation)
 trigger                       take a photo
 config [get [name]]           list settings with range and help
 config set <name> <value>     change (saved in NVS, sensor parameters trigger a recalibration)

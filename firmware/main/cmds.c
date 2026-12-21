@@ -96,6 +96,11 @@ static int cmd_factory_cal(int argc, char **argv)
 
 static int cmd_walktest(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "stop") == 0) {
+        return run(APP_CMD_WALKTEST, -1, 0);
+    }
+    printf("Walk test: LED on while a sensor sees something (1 red, 2 green, 3 blue, 4 yellow, several white).\n"
+           "Every single measurement below the threshold counts, no confirmation. 'walktest stop' ends it.\n");
     return run(APP_CMD_WALKTEST, arg_int(argc, argv, 1, 0), 0);
 }
 
@@ -355,7 +360,7 @@ void cmds_start(void)
          .func = cmd_calibrate},
         {.command = "factory_cal", .help = "offset/crosstalk calibration against a target", .hint = "[mm=100]",
          .func = cmd_factory_cal},
-        {.command = "walktest", .help = "blink blue on detection, no photo", .hint = "[seconds]",
+        {.command = "walktest", .help = "live view: LED on while a sensor detects, no photo", .hint = "[seconds | stop]",
          .func = cmd_walktest},
         {.command = "trigger", .help = "take a photo", .func = cmd_trigger},
         {.command = "config", .help = "show / change settings", .hint = "[get [name] | set <name> <value> | reset]",

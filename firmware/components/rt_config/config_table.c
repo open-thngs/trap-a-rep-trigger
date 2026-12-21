@@ -28,7 +28,7 @@ const cfg_desc_t g_cfg_desc[] = {
     {"stale_band_mm", "stale_band", 0xB4, false, 1, 200, 8, OFF(stale_band_mm), "'unchanged' distance band"},
     {"rebaseline_h", "rebase_h", 0xB5, false, 0, 168, 6, OFF(rebaseline_h), "periodic new baseline (0=off)"},
     {"setup_countdown_s", "countdown", 0xAF, false, 0, 120, 15, OFF(setup_countdown_s), "hands-off countdown before calibration"},
-    {"walktest_s", "walktest_s", 0xAE, false, 0, 600, 60, OFF(walktest_s), "walk test duration after calibration"},
+    {"walktest_s", "walktest_s", 0xAE, false, 0, 3600, 60, OFF(walktest_s), "walk test duration after calibration"},
     {"walktest_cam", "walktest_cam", 0xB8, false, 0, 1, 0, OFF(walktest_cam), "trigger camera during walk test"},
     {"focus_lead_ms", "focus_lead", 0xAB, false, 0, 2000, 10, OFF(focus_lead_ms), "focus before shutter"},
     {"shutter_pulse_ms", "shutter_ms", 0xAC, false, 10, 5000, 500, OFF(shutter_pulse_ms), "shutter pulse length"},

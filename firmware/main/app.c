@@ -85,6 +85,8 @@ static int64_t s_next_keepalive_ms;
 static int64_t s_ble_window_end_ms;
 static int64_t s_last_reject_log_ms[BOARD_TOF_COUNT];
 static det_counter_t s_cnt; /* counting mode: one track per sensor */
+static int64_t s_live_seen_ms[BOARD_TOF_COUNT]; /* walk test: last detection per sensor */
+static led_color_t s_live_color = LED_OFF;
 
 static void count_finish(int i);
 
@@ -502,6 +504,26 @@ static void count_finish(int i)
 static void on_detection(int i)
 {
     const bool walk = s_st.state == APP_STATE_WALKTEST;
+    if (walk) {
+        /* live view: every single measurement below the threshold, no confirmation */
+        vl53_meas_t m;
+        const det_baseline_t *b = &s_st.base[i];
+        if (tof_read(i, &m) == ESP_OK && det_is_detection(b, m.status, m.distance_mm)) {
+            int64_t now = now_ms();
+            bool fresh = now - s_live_seen_ms[i] > 2 * s_cfg.inter_measurement_ms + 50;
+            s_live_seen_ms[i] = now;
+            SAY("walktest sensor %d: %u mm (background %u, threshold %u)\n", i + 1, m.distance_mm, b->mean_mm,
+                b->threshold_mm);
+            if (fresh) {
+                triglog_add(LOG_WALKTEST, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
+                if (s_cfg.walktest_cam) {
+                    take_photo(esp_timer_get_time());
+                }
+            }
+        }
+        tof_clear(i);
+        return;
+    }
     if (counting() && s_cnt.t[i].active) {
         /* event already confirmed: every valid sample keeps it alive */
         vl53_meas_t m;
@@ -511,7 +533,7 @@ static void on_detection(int i)
         tof_clear(i);
         return;
     }
-    const bool cam = walk ? s_cfg.walktest_cam : photos() && s_st.state != APP_STATE_SERIES;
+    const bool cam = photos() && s_st.state != APP_STATE_SERIES;
     const int64_t t0 = esp_timer_get_time();
     if (cam) {
         camera_focus(true); /* focus immediately, validation runs during the focus lead time */
@@ -549,12 +571,6 @@ static void on_detection(int i)
 
     if (cam) {
         take_photo(t0);
-    }
-    if (walk) {
-        led_blink(LED_BLUE, 1, 80, 0);
-        triglog_add(LOG_WALKTEST, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
-        tof_clear(i);
-        return;
     }
 
     if (counting()) {
@@ -833,6 +849,12 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
         setup(c->arg0 != 0, false);
         return ESP_OK;
     case APP_CMD_WALKTEST:
+        if (c->arg0 < 0) { /* stop */
+            if (s_st.state == APP_STATE_WALKTEST) {
+                s_walk_end_ms = now_ms();
+            }
+            return ESP_OK;
+        }
         start_walktest(c->arg0 > 0 ? (int)c->arg0 : (int)s_cfg.walktest_s);
         return ESP_OK;
     case APP_CMD_FACTORY_CAL:
@@ -966,6 +988,29 @@ const char *app_state_name(app_state_t s)
     return "?";
 }
 
+/* Walk test LED: on while a sensor sees something. 1 red, 2 green, 3 blue, 4 yellow, several white. */
+static void live_led(void)
+{
+    static const led_color_t k_col[BOARD_TOF_COUNT] = {LED_RED, LED_GREEN, LED_BLUE, LED_YELLOW};
+    int64_t now = now_ms();
+    int64_t hold = 2 * s_cfg.inter_measurement_ms + 50;
+    int n = 0;
+    led_color_t c = LED_OFF;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (now - s_live_seen_ms[i] <= hold) {
+            c = k_col[i];
+            n++;
+        }
+    }
+    if (n > 1) {
+        c = LED_WHITE;
+    }
+    if (c != s_live_color) {
+        s_live_color = c;
+        led_set(c);
+    }
+}
+
 /* ---------------------------------------------------------------- main loop */
 
 static int64_t next_deadline(void)
@@ -1014,7 +1059,12 @@ static void loop_once(void)
         }
     }
     now = now_ms();
+    if (s_st.state == APP_STATE_WALKTEST) {
+        live_led();
+    }
     if (s_st.state == APP_STATE_WALKTEST && now >= s_walk_end_ms) {
+        s_live_color = LED_OFF;
+        led_set(LED_OFF);
         set_state(APP_STATE_READY);
         led_blink(LED_GREEN, 2, 150, 150);
         clear_all();
