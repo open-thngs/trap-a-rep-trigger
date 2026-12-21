@@ -205,11 +205,16 @@ static void test_config(void)
     cfg_defaults(&c);
     CHECK(c.profile == PROFILE_ECO);
     CHECK(c.inter_measurement_ms == 100);
+    CHECK(c.macro_period == 150);
+    CHECK(c.k_sigma_x10 == 20);
 
     const cfg_desc_t *d = cfg_find("profile");
     CHECK(d != NULL);
+    CHECK(cfg_set(&c, cfg_find("macro_period"), 80));
+    CHECK(c.profile == PROFILE_CUSTOM);
     CHECK(cfg_set(&c, d, PROFILE_FAST));
     CHECK(c.inter_measurement_ms == 20);
+    CHECK(c.macro_period == 150); /* profile restores the default macro period */
     CHECK(cfg_set(&c, d, PROFILE_BALANCED));
     CHECK(c.inter_measurement_ms == 50);
 

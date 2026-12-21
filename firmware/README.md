@@ -145,11 +145,17 @@ nr,animal,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale
 
 ### Speed profiles
 
-| profile | interval | current (4 sensors, estimate) | 3000 mAh |
+| profile | interval | current (4 sensors, estimate at macro 30) | 3000 mAh |
 |---|---|---|---|
 | `eco` (default) | 100 ms | ≈ 3.5 mA | ≈ 5 weeks |
 | `balanced` | 50 ms | ≈ 7 mA | ≈ 2–3 weeks |
 | `fast` | 20 ms | ≈ 18 mA | ≈ 1 week |
+
+All profiles use `macro_period` 150 (default). It halves the noise compared to 30 (σ ≈ 2 mm
+instead of 3–5 mm), so smaller objects are detected; measurements at 20, 50 and 100 ms were all
+valid. The longer integration costs current: the figures above are AN5870 estimates for
+macro 30 and will be higher. Current with macro 150 is not measured yet. For maximum battery
+life, set `macro_period 30` (profile becomes `custom`).
 
 Latency from object to shutter signal is about half an interval, plus the measurement time,
 plus `focus_lead_ms`. To keep camera latency low, switch off the camera's standby and use
