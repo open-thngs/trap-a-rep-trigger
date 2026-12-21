@@ -18,3 +18,11 @@ License: GPL-3.0-or-later
 Files: .gitignore .kibot/* *.yml *.yaml *.ini
 Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
 License: CC0-1.0
+
+Files: firmware/*
+Copyright: 2026, Mirko Häberlin
+License: GPL-3.0-or-later
+
+Files: firmware/components/rt_vl53/vl53_ulp_config.inc
+Copyright: liebman (github.com/liebman/vl53l4cd-ulp), register values by STMicroelectronics (STSW-IMG034)
+License: MIT

@@ -1,0 +1,1016 @@
+/*
+ * RepTrap application: setup, detection fast path, photo series, housekeeping,
+ * light sleep (field mode) and service mode (USB: console + BLE).
+ *
+ * Mode switches (USB plugged / unplugged, BLE off after the setup window) are
+ * done with esp_restart(): the sensors keep running and keep their I2C
+ * addresses, baselines are carried over in RTC memory.
+ */
+#include "app.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/time.h>
+
+#include "ble.h"
+#include "camera.h"
+#include "cmds.h"
+#include "esp_attr.h"
+#include "esp_log.h"
+#include "esp_rom_crc.h"
+#include "esp_rom_sys.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "led.h"
+#include "nvs.h"
+#include "power.h"
+#include "tof_array.h"
+#include "triglog.h"
+
+static const char *TAG = "app";
+
+#define RTC_MAGIC 0x52545031u /* "RTP1" */
+#define BUTTON_LONG_MS 3000
+#define BLE_WINDOW_MS (10 * 60 * 1000)
+#define BASELINE_RETRIES 3
+#define REJECT_LOG_GAP_MS 10000
+
+/* ---------------------------------------------------------------- state */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t crc;
+    /* crc covers everything below */
+    uint8_t present;
+    uint8_t ble_off;      /* BLE window is over */
+    uint8_t forced_field; /* "sleep" command: field mode although USB is connected */
+    uint8_t need_setup;   /* run the setup (countdown + calibration) after restart */
+    det_baseline_t base[BOARD_TOF_COUNT];
+    float temp_base_c;
+    int64_t calib_s;
+} rtc_state_t;
+
+static RTC_NOINIT_ATTR rtc_state_t s_rtc;
+
+typedef enum { MSG_CMD = 1 } msg_type_t;
+
+typedef struct {
+    msg_type_t type;
+    app_cmd_t cmd;
+    SemaphoreHandle_t done;
+    esp_err_t *result;
+} app_msg_t;
+
+static QueueHandle_t s_q;
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static app_config_t s_cfg;
+static app_status_t s_st;      /* protected by s_mux for readers in other tasks */
+static det_series_t s_series;
+static bool s_vbus_boot;
+static bool s_forced_field;
+static bool s_ble_on;
+static int64_t s_calib_s;
+static int64_t s_walk_end_ms;
+static int64_t s_next_house_ms;
+static int64_t s_next_keepalive_ms;
+static int64_t s_ble_window_end_ms;
+static int64_t s_last_reject_log_ms[BOARD_TOF_COUNT];
+
+/* console output only in service mode (no USB host in the field) */
+#define SAY(...)                      \
+    do {                              \
+        if (s_st.service_mode) {      \
+            printf(__VA_ARGS__);      \
+        }                             \
+    } while (0)
+
+static inline int64_t now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+static int64_t wall_s(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec;
+}
+
+static void set_state(app_state_t st)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_st.state = st;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void publish_status(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_st.accepted = triglog_total(LOG_ACCEPTED);
+    s_st.rejected = triglog_total(LOG_REJECTED);
+    s_st.series = triglog_total(LOG_SERIES);
+    portEXIT_CRITICAL(&s_mux);
+    if (s_ble_on) {
+        ble_notify_status();
+    }
+}
+
+static bool armed(int i)
+{
+    return (s_st.present_mask & (1u << i)) && s_st.base[i].threshold_mm > 0;
+}
+
+static tof_settings_t settings(void)
+{
+    tof_settings_t t = {
+        .interval_ms = (uint16_t)s_cfg.inter_measurement_ms,
+        .macro_period = (uint16_t)s_cfg.macro_period,
+        .sigma_mm = (uint16_t)s_cfg.sigma_thresh_mm,
+        .signal_kcps = (uint16_t)s_cfg.signal_thresh_kcps,
+        .roi = (uint8_t)s_cfg.roi,
+    };
+    return t;
+}
+
+static det_params_t det_params(void)
+{
+    det_params_t p;
+    det_params_default(&p);
+    p.min_margin_mm = (uint16_t)s_cfg.min_margin_mm;
+    p.k_sigma_x10 = (uint16_t)s_cfg.k_sigma_x10;
+    p.margin_pct_x10 = (uint16_t)s_cfg.margin_pct_x10;
+    p.max_range_mm = (uint16_t)s_cfg.max_range_mm;
+    p.max_sd_x10 = (uint16_t)s_cfg.max_sd_x10;
+    return p;
+}
+
+static det_ser_params_t ser_params(void)
+{
+    det_ser_params_t p = {
+        .interval_ms = (uint32_t)s_cfg.series_interval_ms,
+        .max_count = (uint16_t)s_cfg.series_max,
+        .stale_ms = (uint32_t)s_cfg.stale_after_min * 60u * 1000u,
+        .stale_band_mm = (uint16_t)s_cfg.stale_band_mm,
+    };
+    return p;
+}
+
+/* ---------------------------------------------------------------- RTC state */
+
+static uint32_t rtc_crc(void)
+{
+    const uint8_t *p = (const uint8_t *)&s_rtc.present;
+    size_t len = sizeof(s_rtc) - offsetof(rtc_state_t, present);
+    return esp_rom_crc32_le(0, p, len);
+}
+
+static bool rtc_valid(void)
+{
+    return s_rtc.magic == RTC_MAGIC && s_rtc.crc == rtc_crc();
+}
+
+static void rtc_invalidate(void)
+{
+    s_rtc.magic = 0;
+}
+
+static void restart_with(bool ble_off, bool forced_field, bool need_setup)
+{
+    s_rtc.present = s_st.present_mask;
+    s_rtc.ble_off = ble_off;
+    s_rtc.forced_field = forced_field;
+    s_rtc.need_setup = need_setup;
+    memcpy(s_rtc.base, s_st.base, sizeof(s_rtc.base));
+    s_rtc.temp_base_c = s_st.temp_base_c;
+    s_rtc.calib_s = s_calib_s;
+    s_rtc.crc = rtc_crc();
+    s_rtc.magic = RTC_MAGIC;
+    camera_release();
+    led_set(LED_OFF);
+    triglog_flush();
+    esp_restart();
+}
+
+/* ---------------------------------------------------------------- factory calibration */
+
+typedef struct {
+    int16_t offset_mm;
+    uint16_t xtalk_kcps;
+} factory_t;
+
+static void factory_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("factory", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        char key[4] = {'s', (char)('1' + i), 0};
+        factory_t f;
+        size_t len = sizeof(f);
+        if (nvs_get_blob(h, key, &f, &len) == ESP_OK && len == sizeof(f)) {
+            tof_set_factory(i, true, f.offset_mm, f.xtalk_kcps);
+        }
+    }
+    nvs_close(h);
+}
+
+static void factory_save(int i, const factory_t *f)
+{
+    nvs_handle_t h;
+    if (nvs_open("factory", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    char key[4] = {'s', (char)('1' + i), 0};
+    nvs_set_blob(h, key, f, sizeof(*f));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* ---------------------------------------------------------------- sensors */
+
+static void stop_all(void)
+{
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (s_st.present_mask & (1u << i)) {
+            tof_stop(i);
+        }
+    }
+}
+
+static void arm_all(void)
+{
+    tof_settings_t t = settings();
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (!(s_st.present_mask & (1u << i))) {
+            continue;
+        }
+        if (s_st.base[i].threshold_mm > 0) {
+            if (tof_arm(i, &t, s_st.base[i].threshold_mm) != ESP_OK) {
+                ESP_LOGE(TAG, "sensor %d: arm failed", i + 1);
+            }
+        } else {
+            tof_stop(i);
+        }
+    }
+}
+
+static void clear_all(void)
+{
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (armed(i)) {
+            tof_clear(i);
+        }
+    }
+}
+
+/* Baseline of one sensor; all other sensors must be stopped (mutual interference). */
+static void baseline_one(int i, const det_params_t *p, det_baseline_t *b)
+{
+    memset(b, 0, sizeof(*b));
+    for (int attempt = 0; attempt < BASELINE_RETRIES; attempt++) {
+        if (tof_baseline(i, p, b) != ESP_OK) {
+            memset(b, 0, sizeof(*b)); /* kind NONE, threshold 0 -> disabled */
+            continue;
+        }
+        if (b->kind != DET_KIND_UNSTABLE) {
+            return;
+        }
+        ESP_LOGW(TAG, "sensor %d unstable, retry", i + 1);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+/*
+ * (Re-)initialise and calibrate the sensors. keep_mask: sensors that keep their
+ * current baseline (object in front of them during a drift re-calibration).
+ */
+static void calibrate(uint8_t keep_mask)
+{
+    app_state_t prev = s_st.state;
+    set_state(APP_STATE_CALIBRATING);
+    stop_all();
+    tof_settings_t t = settings();
+    det_params_t p = det_params();
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (!(s_st.present_mask & (1u << i)) || (keep_mask & (1u << i))) {
+            continue;
+        }
+        det_baseline_t b = {0};
+        if (tof_configure(i, &t) == ESP_OK) {
+            tof_stop(i);
+            baseline_one(i, &p, &b);
+        }
+        portENTER_CRITICAL(&s_mux);
+        s_st.base[i] = b;
+        portEXIT_CRITICAL(&s_mux);
+        triglog_add(LOG_CALIBRATED, (uint8_t)i, b.kind, 0, b.d_low_mm, b.threshold_mm);
+    }
+    float tc = power_chip_temp();
+    portENTER_CRITICAL(&s_mux);
+    s_st.temp_c = tc;
+    s_st.temp_base_c = tc;
+    portEXIT_CRITICAL(&s_mux);
+    s_calib_s = wall_s();
+    arm_all();
+    set_state(prev == APP_STATE_CALIBRATING ? APP_STATE_READY : prev);
+    publish_status();
+}
+
+static led_color_t kind_color(uint8_t kind)
+{
+    switch (kind) {
+    case DET_KIND_GROUND: return LED_GREEN;
+    case DET_KIND_OPEN: return LED_CYAN;
+    case DET_KIND_EDGE: return LED_YELLOW;
+    case DET_KIND_BLOCKED: return LED_MAGENTA;
+    default: return LED_RED; /* missing, failed, unstable */
+    }
+}
+
+/* One blink per sensor in its classification color, then blue blinks = photos (max 10). */
+static void show_status(void)
+{
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        led_color_t c = (s_st.present_mask & (1u << i)) ? kind_color(s_st.base[i].kind) : LED_RED;
+        led_blink(c, 1, 400, 250);
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));
+    uint32_t n = triglog_total(LOG_ACCEPTED) + triglog_total(LOG_SERIES);
+    led_blink(LED_BLUE, n > 10 ? 10 : (int)n, 120, 180);
+}
+
+static void print_baselines(void)
+{
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        const det_baseline_t *b = &s_st.base[i];
+        if (!(s_st.present_mask & (1u << i))) {
+            SAY("  sensor %d: missing\n", i + 1);
+            continue;
+        }
+        SAY("  sensor %d: %-8s valid %3u%%  mean %4u  sd %u.%u  low %4u  margin %3u  -> threshold %4u mm\n", i + 1,
+               det_kind_name(b->kind), b->valid_pct, b->mean_mm, b->sd_x10 / 10, b->sd_x10 % 10, b->d_low_mm,
+               b->margin_mm, b->threshold_mm);
+    }
+}
+
+/* ---------------------------------------------------------------- camera */
+
+/* Focus is already on since t0_us; shutter after the focus lead time. */
+static void take_photo(int64_t t0_us)
+{
+    camera_focus(true);
+    int64_t wait_us = t0_us + (int64_t)s_cfg.focus_lead_ms * 1000 - esp_timer_get_time();
+    if (wait_us > 1000) {
+        vTaskDelay(pdMS_TO_TICKS((wait_us + 999) / 1000));
+    } else if (wait_us > 0) {
+        esp_rom_delay_us((uint32_t)wait_us);
+    }
+    camera_shutter(true);
+    vTaskDelay(pdMS_TO_TICKS(s_cfg.shutter_pulse_ms));
+    camera_release();
+}
+
+static void trigger_led(void)
+{
+    if (s_st.service_mode) {
+        led_blink(LED_GREEN, 1, 60, 0);
+    } else if (s_cfg.led_in_field) {
+        led_blink(LED_GREEN, 1, 30, 0);
+    }
+}
+
+/* ---------------------------------------------------------------- detection fast path */
+
+static void on_detection(int i)
+{
+    const bool walk = s_st.state == APP_STATE_WALKTEST;
+    const bool cam = !walk || s_cfg.walktest_cam;
+    const int64_t t0 = esp_timer_get_time();
+    if (cam) {
+        camera_focus(true); /* focus immediately, validation runs during the focus lead time */
+    }
+
+    const det_baseline_t *b = &s_st.base[i];
+    vl53_meas_t m = {0};
+    uint8_t reason = REJ_NONE;
+    if (tof_read(i, &m) != ESP_OK) {
+        reason = REJ_I2C;
+    } else if (m.status != 0) {
+        reason = REJ_STATUS;
+    } else if (!det_is_detection(b, m.status, m.distance_mm)) {
+        reason = REJ_DISTANCE;
+    }
+    for (int c = 0; c < s_cfg.confirm_count && reason == REJ_NONE; c++) {
+        tof_clear(i);
+        vl53_meas_t m2;
+        uint32_t to = (uint32_t)s_cfg.inter_measurement_ms + 40;
+        if (tof_wait_sample(i, to, &m2) != ESP_OK || !det_is_detection(b, m2.status, m2.distance_mm)) {
+            reason = REJ_CONFIRM;
+        }
+    }
+
+    if (reason != REJ_NONE) {
+        camera_release();
+        tof_clear(i);
+        int64_t now = now_ms();
+        if (now - s_last_reject_log_ms[i] >= REJECT_LOG_GAP_MS) { /* rate limit (log in flash) */
+            s_last_reject_log_ms[i] = now;
+            triglog_add(LOG_REJECTED, (uint8_t)i, m.status, reason, m.distance_mm, b->threshold_mm);
+        }
+        return;
+    }
+
+    if (cam) {
+        take_photo(t0);
+    }
+    if (walk) {
+        led_blink(LED_BLUE, 1, 80, 0);
+        triglog_add(LOG_WALKTEST, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
+        tof_clear(i);
+        return;
+    }
+
+    triglog_add(LOG_ACCEPTED, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
+    det_ser_params_t sp = ser_params();
+    det_series_start(&s_series, &sp, now_ms(), (uint8_t)i, m.distance_mm);
+    set_state(APP_STATE_SERIES);
+    clear_all();
+    trigger_led();
+    publish_status();
+    if (s_st.service_mode) {
+        printf("TRIGGER sensor %d: %u mm (threshold %u)\n", i + 1, m.distance_mm, b->threshold_mm);
+    }
+}
+
+/* ---------------------------------------------------------------- series */
+
+/* Fresh presence check: clear all interrupts, wait one measuring period. */
+static bool presence(uint8_t *sensor, uint16_t *dist)
+{
+    clear_all();
+    int64_t window = (int64_t)s_cfg.inter_measurement_ms + 9 + 60;
+    if (window > 1500) {
+        window = 1500;
+    }
+    int64_t end = now_ms() + window;
+    uint8_t seen = 0;
+    uint16_t d[BOARD_TOF_COUNT] = {0};
+    uint8_t want = 0;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (armed(i)) {
+            want |= 1u << i;
+        }
+    }
+    while (now_ms() < end && seen != want) {
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (!(want & (1u << i)) || (seen & (1u << i)) || !tof_int_low(i)) {
+                continue;
+            }
+            vl53_meas_t m;
+            if (tof_read(i, &m) == ESP_OK && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
+                seen |= 1u << i;
+                d[i] = m.distance_mm;
+            }
+            tof_clear(i);
+        }
+        if (seen & (1u << s_series.sensor)) {
+            break; /* the sensor we are tracking is enough */
+        }
+        vTaskDelay(1);
+    }
+    if (!seen) {
+        return false;
+    }
+    int pick = (seen & (1u << s_series.sensor)) ? s_series.sensor : __builtin_ctz(seen);
+    *sensor = (uint8_t)pick;
+    *dist = d[pick];
+    return true;
+}
+
+static void series_step(void)
+{
+    uint8_t sensor = 0;
+    uint16_t dist = 0;
+    bool present = presence(&sensor, &dist);
+    det_ser_params_t sp = ser_params();
+    det_ser_action_t act = det_series_check(&s_series, &sp, now_ms(), present, sensor, dist);
+    switch (act) {
+    case SER_ACT_TRIGGER:
+        take_photo(esp_timer_get_time());
+        triglog_add(LOG_SERIES, sensor, 0, 0, dist, s_st.base[sensor].threshold_mm);
+        trigger_led();
+        publish_status();
+        break;
+    case SER_ACT_REARM:
+        clear_all();
+        set_state(APP_STATE_READY);
+        publish_status();
+        break;
+    case SER_ACT_REBASELINE: {
+        /* unchanged object for stale_after_min -> it is the new background */
+        stop_all();
+        det_params_t p = det_params();
+        det_baseline_t b;
+        baseline_one(sensor, &p, &b);
+        portENTER_CRITICAL(&s_mux);
+        s_st.base[sensor] = b;
+        portEXIT_CRITICAL(&s_mux);
+        triglog_add(LOG_REBASELINE, sensor, b.kind, 0, b.d_low_mm, b.threshold_mm);
+        arm_all();
+        set_state(APP_STATE_READY);
+        publish_status();
+        break;
+    }
+    case SER_ACT_NONE:
+    default:
+        break;
+    }
+}
+
+/* ---------------------------------------------------------------- setup / walk test */
+
+static void start_walktest(int seconds)
+{
+    if (seconds <= 0) {
+        set_state(APP_STATE_READY);
+        s_ble_window_end_ms = now_ms() + BLE_WINDOW_MS;
+        return;
+    }
+    s_walk_end_ms = now_ms() + (int64_t)seconds * 1000;
+    clear_all();
+    set_state(APP_STATE_WALKTEST);
+    publish_status();
+}
+
+static void setup(bool countdown, bool walktest)
+{
+    set_state(APP_STATE_CALIBRATING);
+    publish_status();
+    if (countdown && s_cfg.setup_countdown_s > 0) {
+        SAY("Setup: hands off for %" PRId32 " s ...\n", s_cfg.setup_countdown_s);
+        led_blink(LED_WHITE, (int)s_cfg.setup_countdown_s, 150, 850);
+    }
+    led_set(LED_YELLOW);
+    calibrate(0);
+    led_set(LED_OFF);
+    SAY("Calibration:\n");
+    print_baselines();
+    show_status();
+    if (walktest) {
+        start_walktest((int)s_cfg.walktest_s);
+    } else {
+        set_state(APP_STATE_READY);
+        s_ble_window_end_ms = now_ms() + BLE_WINDOW_MS;
+    }
+    s_next_house_ms = now_ms() + (int64_t)s_cfg.temp_check_min * 60000;
+}
+
+/* ---------------------------------------------------------------- housekeeping */
+
+static void housekeeping(void)
+{
+    int64_t now = now_ms();
+    if (s_st.state != APP_STATE_READY) {
+        s_next_house_ms = now + 60000; /* postpone */
+        return;
+    }
+    s_next_house_ms = now + (int64_t)s_cfg.temp_check_min * 60000;
+    float tc = power_chip_temp();
+    portENTER_CRITICAL(&s_mux);
+    s_st.temp_c = tc;
+    portEXIT_CRITICAL(&s_mux);
+    bool drift = fabsf(tc - s_st.temp_base_c) >= (float)s_cfg.temp_delta_c;
+    bool aged = s_cfg.rebaseline_h > 0 && wall_s() - s_calib_s >= (int64_t)s_cfg.rebaseline_h * 3600;
+    if (drift || aged) {
+        /* sensors that currently see something keep their baseline */
+        uint8_t keep = 0;
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (armed(i) && tof_int_low(i)) {
+                keep |= 1u << i;
+            }
+        }
+        triglog_add(LOG_DRIFT, 0xFF, drift ? 1 : 0, 0, (uint16_t)(int16_t)(tc * 10.0f),
+                    (uint16_t)(int16_t)(s_st.temp_base_c * 10.0f));
+        calibrate(keep);
+    }
+    triglog_flush();
+}
+
+/* ---------------------------------------------------------------- button */
+
+static void on_button(void)
+{
+    int64_t t0 = now_ms();
+    bool long_press = false;
+    while (power_button()) {
+        if (!long_press && now_ms() - t0 >= BUTTON_LONG_MS) {
+            long_press = true;
+            led_set(LED_MAGENTA);
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    led_set(LED_OFF);
+    if (now_ms() - t0 < 30) {
+        return; /* glitch */
+    }
+    if (long_press) {
+        /* full setup again: also opens the BLE window in field mode */
+        if (s_ble_on || (s_vbus_boot && !s_forced_field)) {
+            setup(true, true);
+        } else {
+            restart_with(false, false, true);
+        }
+    } else {
+        show_status();
+    }
+}
+
+/* ---------------------------------------------------------------- commands */
+
+static void tof_stream(int n, int only)
+{
+    stop_all();
+    uint8_t mask = 0;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if ((s_st.present_mask & (1u << i)) && (only == 0 || only == i + 1)) {
+            mask |= 1u << i;
+            tof_sample_mode(i, (uint16_t)(s_cfg.inter_measurement_ms + i * 3));
+        }
+    }
+    printf("sensor  dist  status  sigma  signal  ambient  spads  (threshold)\n");
+    int64_t end = now_ms() + (int64_t)n * (s_cfg.inter_measurement_ms + 20) + 500;
+    int got[BOARD_TOF_COUNT] = {0};
+    bool done = mask == 0;
+    while (!done && now_ms() < end) {
+        done = true;
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (!(mask & (1u << i)) || got[i] >= n) {
+                continue;
+            }
+            done = false;
+            if (!tof_int_low(i)) {
+                continue;
+            }
+            vl53_meas_t m;
+            if (tof_read(i, &m) == ESP_OK) {
+                printf("  %d    %4u   %3u    %4u   %5u   %5u   %4u   (%u)\n", i + 1, m.distance_mm, m.status,
+                       m.sigma_mm, m.signal_kcps, m.ambient_kcps, m.spad_nb, s_st.base[i].threshold_mm);
+            }
+            tof_clear(i);
+            got[i]++;
+        }
+        vTaskDelay(1);
+    }
+    stop_all();
+    arm_all();
+}
+
+static void factory_cal(int target_mm)
+{
+    stop_all();
+    tof_settings_t t = settings();
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (!(s_st.present_mask & (1u << i))) {
+            continue;
+        }
+        tof_set_factory(i, false, 0, 0);
+        factory_t f = {0};
+        if (tof_configure(i, &t) != ESP_OK) {
+            printf("sensor %d: init failed\n", i + 1);
+            continue;
+        }
+        tof_stop(i);
+        esp_err_t err = tof_factory_cal(i, (uint16_t)target_mm, &f.offset_mm, &f.xtalk_kcps);
+        tof_stop(i);
+        if (err != ESP_OK) {
+            printf("sensor %d: calibration failed (%s)\n", i + 1, esp_err_to_name(err));
+            continue;
+        }
+        factory_save(i, &f);
+        printf("sensor %d: offset %d mm, xtalk %u kcps\n", i + 1, f.offset_mm, f.xtalk_kcps);
+    }
+    calibrate(0);
+}
+
+static esp_err_t handle_cmd(const app_cmd_t *c)
+{
+    switch (c->id) {
+    case APP_CMD_TRIGGER:
+        take_photo(esp_timer_get_time());
+        triglog_add(LOG_MANUAL, 0xFF, 0, 0, 0, 0);
+        publish_status();
+        return ESP_OK;
+    case APP_CMD_CALIBRATE:
+        setup(c->arg0 != 0, false);
+        return ESP_OK;
+    case APP_CMD_WALKTEST:
+        start_walktest(c->arg0 > 0 ? (int)c->arg0 : (int)s_cfg.walktest_s);
+        return ESP_OK;
+    case APP_CMD_FACTORY_CAL:
+        factory_cal(c->arg0 > 0 ? (int)c->arg0 : 100);
+        return ESP_OK;
+    case APP_CMD_TOF_STREAM:
+        tof_stream(c->arg0 > 0 ? (int)c->arg0 : 20, (int)c->arg1);
+        return ESP_OK;
+    case APP_CMD_CONFIG_SET: {
+        const cfg_desc_t *d = cfg_find(c->name);
+        if (!d) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        app_config_t n = s_cfg;
+        if (!cfg_set(&n, d, c->arg0)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        portENTER_CRITICAL(&s_mux);
+        s_cfg = n;
+        portEXIT_CRITICAL(&s_mux);
+        cfg_save(&s_cfg);
+        if (d->sensor_param && s_st.state != APP_STATE_CALIBRATING) {
+            calibrate(0);
+        }
+        return ESP_OK;
+    }
+    case APP_CMD_CONFIG_RESET:
+        cfg_erase();
+        portENTER_CRITICAL(&s_mux);
+        cfg_defaults(&s_cfg);
+        portEXIT_CRITICAL(&s_mux);
+        calibrate(0);
+        return ESP_OK;
+    case APP_CMD_BLE_STOP:
+        if (s_ble_on) {
+            restart_with(true, s_forced_field, false);
+        }
+        return ESP_OK;
+    case APP_CMD_RESET:
+        rtc_invalidate();
+        triglog_flush();
+        esp_restart();
+        return ESP_OK;
+    case APP_CMD_SLEEP:
+        restart_with(true, true, false);
+        return ESP_OK;
+    case APP_CMD_LED:
+        led_set((led_color_t)c->arg0);
+        vTaskDelay(pdMS_TO_TICKS(c->arg1 > 0 ? c->arg1 : 1000));
+        led_set(LED_OFF);
+        return ESP_OK;
+    case APP_CMD_I2C_SCAN:
+        tof_i2c_scan();
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static void handle_msg(app_msg_t *msg)
+{
+    esp_err_t r = handle_cmd(&msg->cmd);
+    if (msg->result) {
+        *msg->result = r;
+    }
+    if (msg->done) {
+        xSemaphoreGive(msg->done);
+    }
+}
+
+esp_err_t app_command(const app_cmd_t *cmd, bool wait)
+{
+    if (!s_q) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    app_msg_t msg = {.type = MSG_CMD, .cmd = *cmd};
+    esp_err_t result = ESP_OK;
+    if (wait) {
+        msg.done = xSemaphoreCreateBinary();
+        msg.result = &result;
+        if (!msg.done) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (xQueueSend(s_q, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (msg.done) vSemaphoreDelete(msg.done);
+        return ESP_ERR_TIMEOUT;
+    }
+    if (wait) {
+        xSemaphoreTake(msg.done, portMAX_DELAY);
+        vSemaphoreDelete(msg.done);
+    }
+    return result;
+}
+
+void app_get_status(app_status_t *out)
+{
+    portENTER_CRITICAL(&s_mux);
+    *out = s_st;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void app_get_config(app_config_t *out)
+{
+    portENTER_CRITICAL(&s_mux);
+    *out = s_cfg;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+const char *app_state_name(app_state_t s)
+{
+    switch (s) {
+    case APP_STATE_READY: return "ready";
+    case APP_STATE_CALIBRATING: return "calibrating";
+    case APP_STATE_SERIES: return "series";
+    case APP_STATE_WALKTEST: return "walktest";
+    }
+    return "?";
+}
+
+/* ---------------------------------------------------------------- main loop */
+
+static int64_t next_deadline(void)
+{
+    int64_t d = s_next_house_ms;
+    if (s_st.state == APP_STATE_SERIES && s_series.next_ms < d) d = s_series.next_ms;
+    if (s_st.state == APP_STATE_WALKTEST && s_walk_end_ms < d) d = s_walk_end_ms;
+    if (s_cfg.keepalive_s > 0 && s_next_keepalive_ms < d) d = s_next_keepalive_ms;
+    return d;
+}
+
+static bool vbus_changed(void)
+{
+    if (s_forced_field || power_vbus() == s_vbus_boot) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50)); /* debounce plugging */
+    return power_vbus() != s_vbus_boot;
+}
+
+static void loop_once(void)
+{
+    const bool service = s_vbus_boot && !s_forced_field;
+    int64_t now = now_ms();
+
+    if (s_st.state == APP_STATE_READY || s_st.state == APP_STATE_WALKTEST) {
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (armed(i) && tof_int_low(i)) {
+                on_detection(i);
+                if (s_st.state == APP_STATE_SERIES) {
+                    break;
+                }
+            }
+        }
+    }
+    now = now_ms();
+    if (s_st.state == APP_STATE_WALKTEST && now >= s_walk_end_ms) {
+        set_state(APP_STATE_READY);
+        led_blink(LED_GREEN, 2, 150, 150);
+        clear_all();
+        publish_status();
+        s_ble_window_end_ms = now + BLE_WINDOW_MS;
+    }
+    if (s_st.state == APP_STATE_SERIES && now >= s_series.next_ms) {
+        series_step();
+    }
+    if (power_button()) {
+        on_button();
+    }
+    if (vbus_changed()) {
+        /* USB plugged: resume in service mode. USB unplugged: device is being placed -> setup. */
+        restart_with(false, false, s_vbus_boot);
+    }
+    now = now_ms();
+    if (now >= s_next_house_ms) {
+        housekeeping();
+    }
+    if (s_cfg.keepalive_s > 0 && now >= s_next_keepalive_ms) {
+        s_next_keepalive_ms = now + (int64_t)s_cfg.keepalive_s * 1000;
+        if (s_st.state == APP_STATE_READY) {
+            camera_focus(true);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            camera_release();
+        }
+    }
+
+    /* Field mode: switch BLE off after the setup window (restart, sensors keep running). */
+    bool ble_window = false;
+    if (!service && s_ble_on) {
+        bool setup_done = s_st.state == APP_STATE_READY && s_ble_window_end_ms > 0;
+        if (setup_done && (!ble_is_connected() || now >= s_ble_window_end_ms)) {
+            restart_with(true, s_forced_field, false);
+        }
+        ble_window = true;
+    }
+
+    app_msg_t msg;
+    if (service || ble_window || s_st.state == APP_STATE_WALKTEST || s_st.state == APP_STATE_CALIBRATING) {
+        /* awake: poll the INT pins every tick (1 ms), commands from console / BLE */
+        if (xQueueReceive(s_q, &msg, 1) == pdTRUE) {
+            handle_msg(&msg);
+        }
+        return;
+    }
+    while (xQueueReceive(s_q, &msg, 0) == pdTRUE) {
+        handle_msg(&msg);
+    }
+
+    /* Field mode: light sleep until a sensor interrupt, button, USB or deadline. */
+    power_wake_t w = {.button = true, .vbus = !s_forced_field && !power_vbus()};
+    if (s_st.state != APP_STATE_SERIES) {
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (armed(i)) {
+                if (tof_int_low(i)) {
+                    return; /* pending detection, handle it right away */
+                }
+                w.gpio_low_mask |= 1ULL << tof_int_pin(i);
+            }
+        }
+    }
+    int64_t dl = next_deadline() - now_ms();
+    if (dl <= 0) {
+        return;
+    }
+    w.timer_us = dl * 1000;
+    power_light_sleep(&w);
+}
+
+void app_run(void)
+{
+    s_q = xQueueCreate(8, sizeof(app_msg_t));
+    led_init();
+    camera_init();
+    power_init();
+    triglog_init();
+    cfg_load(&s_cfg);
+
+    esp_reset_reason_t rr = esp_reset_reason();
+    bool resume = rr == ESP_RST_SW && rtc_valid();
+    if (!resume) {
+        memset(&s_rtc, 0, sizeof(s_rtc));
+    }
+    rtc_invalidate(); /* a crash during start-up must not loop on bad state */
+
+    s_vbus_boot = power_vbus();
+    s_forced_field = resume && s_rtc.forced_field;
+    const bool service = s_vbus_boot && !s_forced_field;
+    if (!service) {
+        esp_log_level_set("*", ESP_LOG_WARN); /* nobody is listening, keep the fast path quiet */
+    }
+
+    ESP_ERROR_CHECK(tof_init());
+    factory_load();
+
+    uint8_t present = 0;
+    if (resume) {
+        present = tof_attach(s_rtc.present);
+        if (present != s_rtc.present) {
+            ESP_LOGW(TAG, "sensors changed after restart (0x%x -> 0x%x), full setup", s_rtc.present, present);
+            resume = false;
+        }
+    }
+    if (!resume) {
+        present = tof_assign_addresses();
+    }
+    s_st.present_mask = present;
+    s_st.service_mode = service;
+    ESP_LOGI(TAG, "mode %s, sensors 0x%x, reset reason %d, %s", service ? "service" : "field", present, rr,
+             resume ? "resume" : "cold start");
+
+    if (service) {
+        cmds_start();
+    }
+    if (!(resume && s_rtc.ble_off)) {
+        s_ble_on = ble_start() == ESP_OK;
+    }
+
+    s_next_house_ms = now_ms() + (int64_t)s_cfg.temp_check_min * 60000;
+    s_next_keepalive_ms = now_ms() + (int64_t)s_cfg.keepalive_s * 1000;
+
+    if (present == 0) {
+        led_blink(LED_RED, 5, 300, 300);
+    }
+
+    if (resume && !s_rtc.need_setup) {
+        memcpy(s_st.base, s_rtc.base, sizeof(s_st.base));
+        s_st.temp_base_c = s_rtc.temp_base_c;
+        s_st.temp_c = s_rtc.temp_base_c;
+        s_calib_s = s_rtc.calib_s;
+        arm_all();
+        set_state(APP_STATE_READY);
+        s_ble_window_end_ms = now_ms() + BLE_WINDOW_MS;
+        publish_status();
+    } else {
+        triglog_add(LOG_BOOT, present, (uint8_t)rr, 0, 0, 0);
+        setup(true, true);
+    }
+
+    for (;;) {
+        loop_once();
+    }
+}
