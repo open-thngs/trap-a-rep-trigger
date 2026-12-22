@@ -31,7 +31,8 @@ typedef struct __attribute__((packed)) {
     uint8_t kind;
     uint8_t sensor;
     uint8_t status;
-    uint8_t reason;
+    uint8_t reason; /* LOG_REJECTED: triglog_reason_t; LOG_ACCEPTED: ms from the first sample to the
+                       shutter signal, 1..255 (0 = not measured, older firmware) */
     uint16_t distance_mm;
     uint16_t threshold_mm;
 } triglog_entry_t;

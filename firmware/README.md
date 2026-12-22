@@ -95,6 +95,9 @@ Far away, the margin grows with the noise.
    Then `confirm_count` more measurements (default 1) must also be below the threshold.
    In ULP mode single measurements occasionally jump 20–30 mm short; without confirmation
    this caused ~1 false photo per 2 minutes in a test, with confirmation none.
+   For the confirmation only this sensor is restarted at once with a 20 ms interval, so it
+   does not wait for the next regular measurement (measured: 22 ms instead of up to 140 ms at
+   100 ms interval). Afterwards it returns to the normal interval.
 3. After `focus_lead_ms` the shutter is pulsed. On a failed validation, focus is released
    without a photo, and the event is logged as `rejected`.
 4. Series: a fresh presence check every `series_interval_ms`. A photo is taken while the
@@ -260,7 +263,7 @@ trigger                       take a photo
 config [get [name]]           list settings with range and help
 config set <name> <value>     change (saved in NVS, sensor parameters trigger a recalibration)
 config reset                  defaults
-log [show [n]] | log clear    event log (accepted / rejected with reason / series / calibrations / drift)
+log [show [n]] | log clear    event log (accepted with latency / rejected with reason / series / calibrations / drift)
 events [csv [new] | info | mark [nr] | clear]
                               counting mode: summary, CSV (all / since the export mark),
                               store and export state, set the export mark, erase

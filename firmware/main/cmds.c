@@ -36,6 +36,8 @@ static int32_t arg_int(int argc, char **argv, int idx, int32_t def)
 
 /* ---------------------------------------------------------------- status */
 
+static void print_latency(void);
+
 static int cmd_status(int argc, char **argv)
 {
     app_status_t st;
@@ -51,6 +53,7 @@ static int cmd_status(int argc, char **argv)
     printf("temp      %.1f C (calibrated at %.1f C)\n", st.temp_c, st.temp_base_c);
     printf("photos    %" PRIu32 " triggers, %" PRIu32 " series photos, %" PRIu32 " rejected\n", st.accepted,
            st.series, st.rejected);
+    print_latency();
     printf("counted   %" PRIu32 " sensor events, %" PRIu32 " animals", st.counted, st.animals);
     if (st.active_mask) {
         printf(" (in progress at sensors 0x%x)", st.active_mask);
@@ -227,6 +230,40 @@ static int cmd_mode(int argc, char **argv)
 
 /* ---------------------------------------------------------------- log */
 
+/* Latency of the photos in the log: first sample below the threshold -> shutter signal. */
+typedef struct {
+    uint32_t n, sum, min, max, last;
+} lat_stats_t;
+
+static lat_stats_t latency_stats(void)
+{
+    lat_stats_t s = {.min = UINT32_MAX};
+    size_t n = triglog_count();
+    for (size_t i = 0; i < n; i++) {
+        triglog_entry_t e;
+        if (triglog_get(i, &e) && e.kind == LOG_ACCEPTED && e.reason > 0) {
+            s.n++;
+            s.sum += e.reason;
+            s.last = e.reason;
+            s.min = e.reason < s.min ? e.reason : s.min;
+            s.max = e.reason > s.max ? e.reason : s.max;
+        }
+    }
+    return s;
+}
+
+static void print_latency(void)
+{
+    lat_stats_t s = latency_stats();
+    if (s.n == 0) {
+        printf("latency   no photo measured yet (first sample -> shutter)\n");
+        return;
+    }
+    printf("latency   last %" PRIu32 " ms, mean %" PRIu32 ", min %" PRIu32 ", max %" PRIu32
+           " ms over %" PRIu32 " photos (first sample -> shutter%s)\n",
+           s.last, (s.sum + s.n / 2) / s.n, s.min, s.max, s.n, s.max >= 255 ? ", 255 = longer" : "");
+}
+
 static int cmd_log(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "clear") == 0) {
@@ -239,7 +276,8 @@ static int cmd_log(int argc, char **argv)
     printf("totals: accepted %" PRIu32 ", series %" PRIu32 ", rejected %" PRIu32 ", walktest %" PRIu32 "\n",
            triglog_total(LOG_ACCEPTED), triglog_total(LOG_SERIES), triglog_total(LOG_REJECTED),
            triglog_total(LOG_WALKTEST));
-    printf("   time_s  event       sensor  dist  thresh  status  reason\n");
+    print_latency();
+    printf("   time_s  event       sensor  dist  thresh  status  reason / latency\n");
     for (size_t i = first; i < n; i++) {
         triglog_entry_t e;
         if (!triglog_get(i, &e)) {
@@ -249,8 +287,14 @@ static int cmd_log(int argc, char **argv)
         if (e.sensor < BOARD_TOF_COUNT) {
             snprintf(sensor, sizeof(sensor), "%u", e.sensor + 1);
         }
+        char why[16];
+        if (e.kind == LOG_ACCEPTED) {
+            snprintf(why, sizeof(why), e.reason ? "%u ms" : "-", e.reason);
+        } else {
+            snprintf(why, sizeof(why), "%s", triglog_reason_name(e.reason));
+        }
         printf(" %8" PRIu32 "  %-10s  %-6s  %4u  %6u  %6u  %s\n", e.t_s, triglog_kind_name(e.kind), sensor,
-               e.distance_mm, e.threshold_mm, e.status, triglog_reason_name(e.reason));
+               e.distance_mm, e.threshold_mm, e.status, why);
     }
     return 0;
 }

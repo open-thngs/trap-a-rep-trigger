@@ -42,6 +42,7 @@ static const char *TAG = "app";
 #define BLE_WINDOW_MS (10 * 60 * 1000)
 #define BASELINE_RETRIES 3
 #define REJECT_LOG_GAP_MS 10000
+#define FAST_CONFIRM_MS 20 /* sensor interval while confirming (a measurement at macro period 150 takes 17-20 ms) */
 
 /* ---------------------------------------------------------------- state */
 
@@ -403,8 +404,9 @@ static void print_baselines(void)
 
 /* ---------------------------------------------------------------- camera */
 
-/* Focus is already on since t0_us; shutter after the focus lead time. */
-static void take_photo(int64_t t0_us)
+/* Focus is already on since t0_us; shutter after the focus lead time. Returns the time of the
+ * shutter signal. */
+static int64_t take_photo(int64_t t0_us)
 {
     camera_focus(true);
     int64_t wait_us = t0_us + (int64_t)s_cfg.focus_lead_ms * 1000 - esp_timer_get_time();
@@ -414,8 +416,10 @@ static void take_photo(int64_t t0_us)
         esp_rom_delay_us((uint32_t)wait_us);
     }
     camera_shutter(true);
+    int64_t shutter_us = esp_timer_get_time();
     vTaskDelay(pdMS_TO_TICKS(s_cfg.shutter_pulse_ms));
     camera_release();
+    return shutter_us;
 }
 
 static void trigger_led(void)
@@ -549,12 +553,34 @@ static void on_detection(int i)
     } else if (!det_is_detection(b, m.status, m.distance_mm)) {
         reason = REJ_DISTANCE;
     }
+    /* Confirmation without waiting a whole measuring interval: restart this sensor right away
+     * with a short interval, so the next sample follows within about FAST_CONFIRM_MS. */
+    bool fast = false;
+    if (reason == REJ_NONE && s_cfg.confirm_count > 0 && s_cfg.inter_measurement_ms > FAST_CONFIRM_MS) {
+        fast = tof_sample_mode(i, FAST_CONFIRM_MS) == ESP_OK;
+    }
     for (int c = 0; c < s_cfg.confirm_count && reason == REJ_NONE; c++) {
-        tof_clear(i);
+        if (!fast) {
+            tof_clear(i);
+        }
         vl53_meas_t m2;
-        uint32_t to = (uint32_t)s_cfg.inter_measurement_ms + 40;
+        /* only the next sample counts: the sensor's period is the interval + up to 9 % offset
+         * (sample mode: every sample interrupts; threshold mode: no interrupt = not below) */
+        uint32_t period = (uint32_t)s_cfg.inter_measurement_ms;
+        uint32_t to = fast ? 2 * FAST_CONFIRM_MS + 10 /* first sample after a restart: up to 2 periods */
+                           : period + period / 4 + 4;
         if (tof_wait_sample(i, to, &m2) != ESP_OK || !det_is_detection(b, m2.status, m2.distance_mm)) {
             reason = REJ_CONFIRM;
+        }
+        if (fast) {
+            tof_clear(i);
+        }
+    }
+    const int64_t t_conf = esp_timer_get_time();
+    if (fast) { /* back to the normal interval and the threshold interrupt */
+        tof_settings_t st = settings();
+        if (tof_arm(i, &st, b->threshold_mm) != ESP_OK) {
+            ESP_LOGE(TAG, "sensor %d: arm failed", i + 1);
         }
     }
 
@@ -565,12 +591,14 @@ static void on_detection(int i)
         if (now - s_last_reject_log_ms[i] >= REJECT_LOG_GAP_MS) { /* rate limit (log in flash) */
             s_last_reject_log_ms[i] = now;
             triglog_add(LOG_REJECTED, (uint8_t)i, m.status, reason, m.distance_mm, b->threshold_mm);
+            publish_status();
         }
         return;
     }
 
+    int64_t t_shut = 0;
     if (cam) {
-        take_photo(t0);
+        t_shut = take_photo(t0);
     }
 
     if (counting()) {
@@ -582,7 +610,12 @@ static void on_detection(int i)
         return;
     }
 
-    triglog_add(LOG_ACCEPTED, (uint8_t)i, m.status, 0, m.distance_mm, b->threshold_mm);
+    int64_t lat_ms = t_shut > 0 ? (t_shut - t0 + 999) / 1000 : 0; /* first sample -> shutter, for comparisons */
+    if (lat_ms > 255) {
+        lat_ms = 255;
+    }
+    triglog_add(LOG_ACCEPTED, (uint8_t)i, m.status, (uint8_t)(t_shut > 0 && lat_ms < 1 ? 1 : lat_ms), m.distance_mm,
+                b->threshold_mm);
     det_ser_params_t sp = ser_params();
     det_series_start(&s_series, &sp, now_ms(), (uint8_t)i, m.distance_mm);
     set_state(APP_STATE_SERIES);
@@ -590,7 +623,8 @@ static void on_detection(int i)
     trigger_led();
     publish_status();
     if (s_st.service_mode) {
-        printf("TRIGGER sensor %d: %u mm (threshold %u)\n", i + 1, m.distance_mm, b->threshold_mm);
+        printf("TRIGGER sensor %d: %u mm (threshold %u), shutter %lld ms after the first sample (confirmation %lld ms)\n",
+               i + 1, m.distance_mm, b->threshold_mm, (long long)((t_shut - t0) / 1000), (long long)((t_conf - t0) / 1000));
     }
 }
 
