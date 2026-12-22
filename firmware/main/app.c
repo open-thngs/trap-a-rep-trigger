@@ -18,6 +18,7 @@
 #include "ble.h"
 #include "camera.h"
 #include "cmds.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_rom_crc.h"
@@ -866,6 +867,84 @@ static void tof_stream(int n, int only, bool quiet)
     arm_all();
 }
 
+/* Stream for the live page (tools/live): every sample of every sensor as one machine-readable
+ * line, until a key arrives, max_s passes, or the keepalive stops. Detection is off meanwhile.
+ *   @I,<interval_ms>,<macro_period>,<present_mask>,<pitch_mm>,<fov_deg_x10>
+ *   @C,<mode>,<confirm_count>,<series_interval_ms>,<series_max>,<count_gap_ms>,<count_merge_ms>
+ *   @B,<sensor>,<kind>,<valid_pct>,<mean_mm>,<sd_x10>,<low_mm>,<margin_mm>,<threshold_mm>
+ *   @L,<sensor>,<t_ms>,<dist_mm>,<status>,<sigma_mm>,<signal_kcps>,<ambient_kcps>
+ *   @E,<reason>
+ * '.' is the keepalive: once one arrived, 3 s without one ends the stream (page closed).
+ * Any other byte ends it at once. */
+#define LIVE_KEEPALIVE_MS 3000
+
+static void live_stream(int max_s)
+{
+    stop_all();
+    static const uint8_t pct[BOARD_TOF_COUNT] = BOARD_TOF_IM_OFFSET_PCT;
+    uint8_t mask = 0;
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        if (s_st.present_mask & (1u << i)) {
+            /* the same small per-sensor offsets as in detection, so the pulses don't stay in step */
+            uint32_t ms = (s_cfg.inter_measurement_ms * (100u + pct[i]) + 50u) / 100u;
+            if (tof_sample_mode(i, (uint16_t)ms) == ESP_OK) {
+                mask |= 1u << i;
+            }
+        }
+    }
+    printf("@I,%" PRId32 ",%" PRId32 ",%u,%u,%u\n", s_cfg.inter_measurement_ms, s_cfg.macro_period, mask,
+           BOARD_TOF_PITCH_MM, BOARD_TOF_FOV_DEG_X10);
+    /* what detection would do with these samples: the page simulates photos and counting */
+    printf("@C,%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 "\n", s_cfg.mode, s_cfg.confirm_count,
+           s_cfg.series_interval_ms, s_cfg.series_max, s_cfg.count_gap_ms, s_cfg.count_merge_ms);
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        const det_baseline_t *b = &s_st.base[i];
+        printf("@B,%d,%s,%u,%u,%u,%u,%u,%u\n", i + 1, det_kind_name(b->kind), b->valid_pct, b->mean_mm, b->sd_x10,
+               b->d_low_mm, b->margin_mm, b->threshold_mm);
+    }
+    const char *why = "timeout";
+    int64_t t0 = now_ms(), end = t0 + (int64_t)max_s * 1000, last_keep = 0;
+    while (mask) {
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            if (!(mask & (1u << i)) || !tof_int_low(i)) {
+                continue;
+            }
+            vl53_meas_t m;
+            if (tof_read(i, &m) == ESP_OK) {
+                printf("@L,%d,%" PRId64 ",%u,%u,%u,%u,%u\n", i + 1, now_ms() - t0, m.distance_mm, m.status,
+                       m.sigma_mm, m.signal_kcps, m.ambient_kcps);
+            }
+            tof_clear(i);
+        }
+        uint8_t ch;
+        int64_t now = now_ms();
+        if (usb_serial_jtag_read_bytes(&ch, 1, 0) > 0) {
+            if (ch != '.') {
+                why = "stopped";
+                break;
+            }
+            last_keep = now;
+        }
+        if (last_keep && now - last_keep > LIVE_KEEPALIVE_MS) {
+            why = "no keepalive";
+            break;
+        }
+        if (now >= end) {
+            break;
+        }
+        vTaskDelay(1);
+    }
+    if (!mask) {
+        why = "no sensor";
+    }
+    stop_all();
+    while (usb_serial_jtag_read_bytes(&(uint8_t){0}, 1, pdMS_TO_TICKS(30)) > 0) {
+        /* drop keepalives still on the way, they would end up on the command line */
+    }
+    printf("@E,%s\n", why);
+    arm_all();
+}
+
 static void factory_show(void)
 {
     for (int i = 0; i < BOARD_TOF_COUNT; i++) {
@@ -960,6 +1039,9 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
         return ESP_OK;
     case APP_CMD_TOF_STREAM:
         tof_stream(c->arg0 > 0 ? (int)c->arg0 : 20, (int)(c->arg1 & 0xFF), (c->arg1 & 0x100) != 0);
+        return ESP_OK;
+    case APP_CMD_LIVE:
+        live_stream(c->arg0 > 0 ? (int)c->arg0 : 600);
         return ESP_OK;
     case APP_CMD_CONFIG_SET: {
         const cfg_desc_t *d = cfg_find(c->name);

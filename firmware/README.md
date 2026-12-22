@@ -286,6 +286,7 @@ status                        mode, sensors, baselines, counters
 mode [photo|count|both]       operating mode (same as config set mode 0/1/2)
 i2c_scan                      expect 0x14 0x1e 0x28 0x32
 tof [n] [sensor] [q]          live distance/status/sigma/signal/ambient; q: only timing + noise
+live [max s]                  data stream for tools/live (@I/@C/@B/@L/@E lines), any key stops; '.' = keepalive
 calibrate [-c]                new baseline (-c: with countdown)
 factory_cal [mm]              step 1: offset, flat target at mm (default 100) in front of all sensors
 factory_cal xtalk <mm>        step 2 (cover glass only): crosstalk, flat target farther away (300..600 mm)

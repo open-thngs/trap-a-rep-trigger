@@ -22,6 +22,7 @@ typedef enum {
     APP_CMD_I2C_SCAN,
     APP_CMD_TIME_SET,     /* arg0: unix time (UTC) */
     APP_CMD_EVENTS_CLEAR, /* erase the counting event store */
+    APP_CMD_LIVE,         /* arg0: max seconds; stream for the live page until a key */
 } app_cmd_id_t;
 
 typedef enum {

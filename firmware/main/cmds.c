@@ -88,6 +88,11 @@ static int cmd_tof(int argc, char **argv)
     return run(APP_CMD_TOF_STREAM, arg_int(argc, argv, 1, 20), sensor | (quiet ? 0x100 : 0));
 }
 
+static int cmd_live(int argc, char **argv)
+{
+    return run(APP_CMD_LIVE, arg_int(argc, argv, 1, 600), 0);
+}
+
 static int cmd_calibrate(int argc, char **argv)
 {
     bool countdown = argc > 1 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "countdown") == 0);
@@ -507,6 +512,8 @@ void cmds_start(void)
         {.command = "status", .help = "mode, sensors, baselines, counters", .func = cmd_status},
         {.command = "i2c_scan", .help = "list I2C devices (expect 0x14 0x1e 0x28 0x32)", .func = cmd_i2c_scan},
         {.command = "tof", .help = "live measurements, then timing and noise", .hint = "[samples] [sensor 1-4] [q = summary only]", .func = cmd_tof},
+        {.command = "live", .help = "data stream for the live page (tools/live), any key stops, no detection meanwhile",
+         .hint = "[max seconds = 600]", .func = cmd_live},
         {.command = "calibrate", .help = "new baseline for all sensors", .hint = "[-c = with countdown]",
          .func = cmd_calibrate},
         {.command = "factory_cal", .help = "offset (step 1, 100 mm) / cover glass crosstalk (step 2, farther target) calibration",

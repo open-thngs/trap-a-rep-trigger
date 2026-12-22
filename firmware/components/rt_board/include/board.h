@@ -23,6 +23,10 @@
  * sensors drift past each other instead of pulsing in sync (mutual interference).
  * At 100 ms: 100 / 103 / 107 / 109 ms. */
 #define BOARD_TOF_IM_OFFSET_PCT {0, 3, 7, 9}
+/* Geometry for the live view: sensors 1..4 in one straight row, 40 mm apart (x = 89.4 / 129.4 /
+ * 169.4 / 209.4 mm on the PCB, next to TP_XSHUT_1..4), each with an 18 degree field of view. */
+#define BOARD_TOF_PITCH_MM 40
+#define BOARD_TOF_FOV_DEG_X10 180
 
 /* Camera remote via ILD213T opto coupler to 3.5 mm jack J3, active high */
 #define BOARD_PIN_SHUTTER GPIO_NUM_11
