@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RepTrap Live</title>
+<!-- Live view of the four distance sensors over USB (Web Serial: Chrome or Edge). Talks to the firmware
+     command "live". Runs from the file system, no network access, no libraries.
+     Files: this page (layout), live.css + live.js (this tool), ../shared/ui.css + ui.js (design system, helpers). -->
+<link rel="stylesheet" href="../shared/ui.css">
+<link rel="stylesheet" href="live.css">
+</head>
+<body>
+<div class="app">
+  <!-- ====================================================== sidebar: connection, views, settings -->
+  <aside class="sidebar" aria-label="Steuerung">
+    <div class="brand"><div class="logo">RT</div>
+      <div><div class="brand-name">RepTrap Live</div><div class="brand-sub">Sensoren live über USB</div></div></div>
+
+    <section class="side-section" aria-label="Verbindung">
+      <div class="status"><span class="dot" id="dot"></span><span id="state">nicht verbunden</span></div>
+      <div class="side-note" id="state-sub">Gerät per USB anschließen und verbinden.</div>
+      <button class="btn btn-primary btn-block" id="connect">Gerät verbinden</button>
+      <div class="row">
+        <button class="btn" id="pause" disabled title="Leertaste">Pause</button>
+        <button class="btn" id="demo" title="ohne Gerät ausprobieren: simulierte Messwerte">Demo</button>
+      </div>
+    </section>
+
+    <nav class="side-section" aria-label="Ansichten">
+      <h3 class="side-title">Ansicht</h3>
+      <div class="nav">
+        <button data-view="live"><span class="nav-row"><span class="t">Live</span><span class="k">1</span></span>
+          <span class="d">Was die Sensoren gerade sehen</span></button>
+        <button data-view="noise"><span class="nav-row"><span class="t">Höhe &amp; Rauschen</span><span class="k">2</span></span>
+          <span class="d">Höhe über Boden und Schwankung</span></button>
+        <button data-view="sim"><span class="nav-row"><span class="t">Auslösung</span><span class="k">3</span></span>
+          <span class="d">Was das Gerät getan hätte</span></button>
+      </div>
+    </nav>
+
+    <section class="side-section" aria-label="Einstellungen">
+      <h3 class="side-title">Einstellungen</h3>
+      <div class="field"><label for="s-smooth">Glättung</label>
+        <select class="control" id="s-smooth" data-setting="smooth">
+          <option value="1">aus (jede Messung)</option><option value="3">Mittel aus 3 Messungen</option>
+          <option value="5">Mittel aus 5 Messungen</option><option value="10">Mittel aus 10 Messungen</option></select></div>
+      <div class="field"><label for="s-shift">Auslöseschwelle</label>
+        <select class="control" id="s-shift" data-setting="shift">
+          <option value="-4">4 mm tiefer (empfindlicher)</option><option value="-2">2 mm tiefer (empfindlicher)</option>
+          <option value="0">wie im Gerät</option><option value="2">2 mm höher</option><option value="4">4 mm höher</option>
+          <option value="6">6 mm höher</option><option value="10">10 mm höher</option></select>
+        <div class="hint">nur hier zum Ausprobieren, Gerät bleibt gleich</div></div>
+
+      <div class="field" data-for="live"><label for="s-max">Größter Abstand</label>
+        <select class="control" id="s-max" data-setting="max">
+          <option value="auto">automatisch (Boden)</option><option value="100">100 mm</option><option value="200">200 mm</option>
+          <option value="300">300 mm</option><option value="500">500 mm</option><option value="1000">1000 mm</option><option value="1300">1300 mm</option></select></div>
+      <div class="field" data-for="live"><label for="s-range">Farbskala</label>
+        <select class="control" id="s-range" data-setting="range">
+          <option value="0">ganzer Bereich</option><option value="100">nur die untersten 100 mm</option>
+          <option value="50">nur die untersten 50 mm</option></select>
+        <div class="hint">schmal = kleine Tiere deutlicher</div></div>
+
+      <div class="field" data-for="noise"><label for="s-hmax">Höhenachse bis</label>
+        <select class="control" id="s-hmax" data-setting="hmax">
+          <option value="auto">automatisch</option><option value="20">20 mm</option><option value="50">50 mm</option>
+          <option value="100">100 mm</option><option value="200">200 mm</option><option value="500">500 mm</option><option value="1000">1000 mm</option></select>
+        <div class="hint">Gilt für alle vier Sensoren gleich</div></div>
+
+      <div class="field" data-for="sim"><label for="s-mode">Modus</label>
+        <select class="control" id="s-mode" data-setting="mode">
+          <option value="dev">wie im Gerät</option><option value="0">Foto</option><option value="1">Zählen</option><option value="2">Foto und Zählen</option></select></div>
+      <div class="field" data-for="sim"><label for="s-confirm">Bestätigung</label>
+        <select class="control" id="s-confirm" data-setting="confirm">
+          <option value="dev">wie im Gerät</option><option value="0">keine</option><option value="1">1 weitere Messung</option>
+          <option value="2">2 weitere Messungen</option><option value="3">3 weitere Messungen</option></select>
+        <div class="hint">müssen auch unter der Schwelle liegen</div></div>
+    </section>
+
+    <div class="side-foot">
+      <div class="side-note" id="devinfo"></div>
+      <div class="side-note">Solange die Ansicht läuft, erkennt das Gerät nichts. Tasten: Leertaste Pause, 1 2 3 Ansicht.</div>
+      <button class="btn btn-ghost btn-danger btn-block" id="reset">Alles zurücksetzen</button>
+    </div>
+  </aside>
+
+  <!-- ====================================================== workspace -->
+  <main class="main">
+    <header class="topbar">
+      <div><h1 id="view-title">Live</h1><div class="desc" id="view-desc"></div></div>
+      <span class="spacer"></span>
+      <span class="pill num" id="rate" hidden></span>
+      <span class="pill" id="source" hidden></span>
+    </header>
+    <div class="banner" id="nosupport" hidden><span>⚠</span><span>Dieser Browser kann nicht auf USB-Geräte zugreifen.
+      Bitte die Seite in <b>Chrome</b> oder <b>Edge</b> öffnen. Die Demo funktioniert trotzdem.</span></div>
+
+    <!-- -------------------------------------------- view: live -->
+    <div class="content view" id="view-live">
+      <div class="grid-live">
+        <section class="card">
+          <div class="card-head"><h2>Draufsicht</h2><span class="sub">Kreis = Messfleck auf Höhe des Objekts, Farbe = Abstand</span></div>
+          <div class="card-body"><svg class="chart" id="top" role="img" aria-label="Draufsicht der vier Messflecken"></svg></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Seitenansicht</h2><span class="sub">Sichtkegel (18°) bis zum gemessenen Abstand</span></div>
+          <div class="card-body"><svg class="chart" id="side" role="img" aria-label="Seitenansicht der vier Sichtkegel"></svg></div>
+        </section>
+        <div class="legend span2" id="legend"></div>
+        <section class="card span2">
+          <div class="card-head"><h2>Verlauf</h2><span class="sub">letzte 10 Sekunden, eine Zeile pro Sensor, Farbe = Abstand</span></div>
+          <div class="wf"><div class="wf-rows"><span>1</span><span>2</span><span>3</span><span>4</span></div>
+            <canvas class="chart" id="wf" aria-label="Verlauf der Abstände der letzten 10 Sekunden"></canvas>
+            <div class="axis-time"><span>−10 s</span><span>−5 s</span><span>jetzt</span></div></div>
+        </section>
+        <section class="card span2">
+          <div class="card-head"><h2>Messwerte</h2><span class="sub" id="cfginfo"></span></div>
+          <div class="tablewrap"><table>
+            <thead><tr><th>Sensor</th><th>Abstand</th><th>Höhe über Boden</th><th>Status</th><th>Sigma</th><th>Signal</th>
+              <th>Umgebungslicht</th><th>Boden (Kalibrierung)</th><th>Schwelle</th><th>Messrate</th></tr></thead>
+            <tbody id="tbody"></tbody></table></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- -------------------------------------------- view: height & noise -->
+    <div class="content view" id="view-noise" hidden>
+      <section class="card fill">
+        <div class="card-head"><h2>Höhe über dem Boden</h2>
+          <span class="sub">Links die letzten 10 s, daneben die Häufigkeit jeder Höhe in den letzten 30 s. Die Zahlen rechts beschreiben nur das Rauschen:
+            4 und mehr Messungen in Folge über der Schwelle gelten als Objekt und zählen dort nicht mit.</span></div>
+        <div class="hrows" id="hrows"></div>
+        <div class="htime"><div class="axis-time"><span>−10 s</span><span>−5 s</span><span>jetzt</span></div><div class="axis-hist">Anzahl →</div><div></div></div>
+        <div class="legend">
+          <span><svg width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" stroke="var(--data)" stroke-width="2"/></svg> geglättet</span>
+          <span><svg width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" stroke="var(--data)" stroke-opacity="0.35" stroke-width="1"/></svg> jede Messung</span>
+          <span><svg width="24" height="10"><line x1="1" y1="5" x2="23" y2="5" stroke="var(--text-3)" stroke-dasharray="2 3"/></svg> Auslöseschwelle</span>
+          <span><svg width="8" height="10"><rect x="3" y="1" width="2" height="8" fill="var(--unknown)"/></svg> ungültige Messung</span>
+          <span><span class="swatch" style="background:var(--text)"></span> Messungen über der Schwelle (würden auslösen)</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- -------------------------------------------- view: trigger simulation -->
+    <div class="content view" id="view-sim" hidden>
+      <div class="grid-sim">
+        <div class="tiles span2">
+          <div class="tile"><div class="k">Fotos</div><div class="n" id="k-photo">0</div><div class="s" id="k-photo-s"></div></div>
+          <div class="tile"><div class="k">Verworfen</div><div class="n" id="k-reject">0</div><div class="s">Bestätigung lag nicht unter der Schwelle</div></div>
+          <div class="tile"><div class="k">Ereignisse (Zählung)</div><div class="n" id="k-events">0</div><div class="s" id="k-events-s"></div></div>
+          <div class="tile"><div class="k">Tiere</div><div class="n" id="k-animals">0</div><div class="s">gleichzeitige Nachbarsensoren = ein Tier</div></div>
+        </div>
+        <section class="card">
+          <div class="card-head"><h2>Zeitleiste</h2><span class="sub" id="siminfo"></span></div>
+          <div class="card-body"><canvas class="chart" id="sc" aria-label="Zeitleiste der simulierten Auslösungen und Ereignisse"></canvas></div>
+          <div class="axis-time" style="padding-left:72px"><span>−30 s</span><span>−20 s</span><span>−10 s</span><span>jetzt</span></div>
+          <div class="legend" id="simlegend" style="margin-top:8px"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Protokoll</h2><span class="sub">neueste zuerst</span><span class="spacer"></span>
+            <button class="btn btn-sm" id="sim-reset" title="Zähler und Protokoll leeren">Zähler neu starten</button></div>
+          <div class="tablewrap"><table>
+            <thead><tr><th class="l">Zeit</th><th class="l">Was</th><th>Sensor</th><th class="l">Details</th></tr></thead>
+            <tbody id="simlog"></tbody></table></div>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+<div id="tip" hidden></div>
+<div class="toasts" id="toasts"></div>
+
+<script src="../shared/ui.js"></script>
+<script src="live.js"></script>
+</body>
+</html>

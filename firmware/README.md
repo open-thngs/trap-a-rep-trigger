@@ -276,6 +276,62 @@ height difference, and devices standing side by side (sensor 4 of one next to se
 next; their clocks agree to about a second, hence the extra tolerance). The heading shows both
 counts for comparison.
 
+### Live view of the sensors
+
+[`tools/live/reptrap-live.html`](tools/live/reptrap-live.html) is a separate page that shows the
+four sensors live over USB. Open it in **Chrome or Edge** (Web Serial; Firefox and Safari can't),
+click "Gerät verbinden" and choose the RepTrap port. Close `reptrap`, `idf.py monitor` or any other
+terminal on that port first. "Demo" (or `reptrap-live.html?demo`) shows simulated values without
+a device. Left: connection, views (keys 1–3, `?tab=noise` / `?tab=sim` opens one directly) and the
+options of the current view; Space pauses.
+
+Valid for all views: "Glättung" (mean of the last valid samples, default 5) and
+"Auslöseschwelle", which moves the trigger threshold 2–10 mm up or down **on the page only**, to
+try out a different margin before changing the device. The page remembers all options and the
+last 60 s of samples in the browser: after closing or unplugging, the last recording is shown
+again. "Alles zurücksetzen" (click twice) removes both.
+
+**Live**
+
+- **Draufsicht** (top view): one circle per sensor in the real row (40 mm apart). The circle is the
+  sensor's measuring spot at the height of what it measures (18° cone: diameter = 2 × distance ×
+  tan 9°), so an object makes it smaller. Color = distance, from 0 to "Größter Abstand". Default
+  "automatisch": a step (100, 200, 300, 500, 1000, 1300 mm) just above the calibrated ground; it
+  grows at once and shrinks only after 5 s, so it does not flicker. A fixed value is possible.
+  "Farbskala" can spread the colors over the lowest 50 / 100 mm only, so a few mm of height become
+  visible. Dashed:
+  the ground spot from the calibration. Black ring: below the trigger threshold. Hatched: invalid
+  measurement (with "Glättung", only when at least half of the samples are invalid).
+- **Seitenansicht** (side view): the four cones down to the measured distance, ground (dashed) and
+  threshold (dotted) from the calibration, height of an object.
+- **Verlauf**: the last 10 s, one row per sensor. Something walking along the row shows up as a
+  diagonal, so the direction can be seen.
+- **Messwerte**: distance, height, status, sigma, signal, ambient light, ground, threshold, rate.
+
+**Höhe & Rauschen** — one row per sensor:
+
+- height above the calibrated ground over the last 10 s (every sample thin, smoothed thick), the
+  threshold dotted, invalid samples as ticks at the bottom; the height axis is automatic (same
+  steps and delay as above) or fixed ("Höhenachse bis");
+- next to it the distribution of the last 30 s on the same height axis; bars above the threshold
+  in black (these samples would trigger);
+- the numbers: noise (sd), 99 % quantile, highest value, samples above the threshold, invalid
+  samples, and how much room is left between the noise and the threshold. 4 or more samples in a
+  row above the threshold count as an object and are left out of these numbers.
+
+**Auslösung (Simulation)** — computes from the live samples what the device would have done,
+with the same rules as the firmware (confirmation, series with presence check, counting events per
+sensor, neighbours merged into one animal). Mode and confirmation come from the device (`@C`
+line) and can be changed on the page; the "Auslöseschwelle" option applies too. A change is computed
+again over the last 60 s. Shows photos, series photos, rejected detections (confirmation failed),
+counting events and animals in a 30 s timeline and a log. Not simulated: stale objects /
+re-baseline after minutes, and the shorter confirmation interval the device uses with slow
+profiles (the live stream always runs at the profile interval).
+
+While the view runs, the device does not detect and does not take photos. It returns to normal
+when the view is paused, the page is closed (after 3 s without keepalive), or after 10 minutes.
+The page uses the console command `live`.
+
 ## Console (USB)
 
 `idf.py -p COM4 monitor` (or any serial terminal on the USB-Serial-JTAG port, or `reptrap shell`),
@@ -355,6 +411,8 @@ components/
   rt_camera rt_led rt_power
 test/host            unit tests (gcc)
 tools/reptrap        PC command line tool (Python, pyserial)
+tools/live           live view of the sensors over USB (page, live.css, live.js; Web Serial)
+tools/shared         look and helpers of both pages (ui.css, ui.js)
 ```
 
 The ULP register table in `rt_vl53` was ported from
