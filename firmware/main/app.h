@@ -66,3 +66,7 @@ esp_err_t app_command(const app_cmd_t *cmd, bool wait);
 void app_get_status(app_status_t *out);
 void app_get_config(app_config_t *out);
 const char *app_state_name(app_state_t s);
+/* "watch": detection keeps running and reports every decision as an @ line (console task) */
+void app_watch_begin(void); /* prints @W, @I, @C, @B */
+void app_watch_end(void);
+void app_watch_beat(void); /* prints @H: time, state, counting sensors */

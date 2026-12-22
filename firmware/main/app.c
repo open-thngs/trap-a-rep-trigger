@@ -100,9 +100,47 @@ static void count_finish(int i);
         }                             \
     } while (0)
 
+/* "watch" (console command): detection runs as usual and every decision is also reported as an
+ * @ line for the page tools/live (view "Gerät"). Times are ms since boot. */
+static volatile bool s_watch;
+#define WATCH(...)                    \
+    do {                              \
+        if (s_watch) {                \
+            printf(__VA_ARGS__);      \
+        }                             \
+    } while (0)
+
 static inline int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
+}
+
+static const char *const k_rej_name[] = {"none", "status", "distance", "i2c", "confirm"};
+
+/* @I / @C / @B lines: timing and geometry, what detection does, baselines (live and watch) */
+static void print_info(const app_config_t *c, uint8_t mask)
+{
+    printf("@I,%" PRId32 ",%" PRId32 ",%u,%u,%u\n", c->inter_measurement_ms, c->macro_period, mask, BOARD_TOF_PITCH_MM,
+           BOARD_TOF_FOV_DEG_X10);
+    printf("@C,%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 "\n", c->mode, c->confirm_count,
+           c->series_interval_ms, c->series_max, c->count_gap_ms, c->count_merge_ms);
+}
+static void print_base(int i, const det_baseline_t *b)
+{
+    printf("@B,%d,%s,%u,%u,%u,%u,%u,%u\n", i + 1, det_kind_name(b->kind), b->valid_pct, b->mean_mm, b->sd_x10,
+           b->d_low_mm, b->margin_mm, b->threshold_mm);
+}
+static void watch_bases(void)
+{
+    if (s_watch) {
+        for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+            print_base(i, &s_st.base[i]);
+        }
+    }
+}
+static void watch_sample(int i, int64_t t_ms, const vl53_meas_t *m)
+{
+    WATCH("@D,%" PRId64 ",%d,%u,%u\n", t_ms, i + 1, m->distance_mm, m->status);
 }
 
 static int64_t wall_s(void)
@@ -364,6 +402,7 @@ static void calibrate(uint8_t keep_mask)
     arm_all();
     set_state(prev == APP_STATE_CALIBRATING ? APP_STATE_READY : prev);
     publish_status();
+    watch_bases();
 }
 
 static led_color_t kind_color(uint8_t kind)
@@ -440,6 +479,10 @@ static void rebaseline(uint8_t sensor)
     s_st.base[sensor] = b;
     portEXIT_CRITICAL(&s_mux);
     triglog_add(LOG_REBASELINE, sensor, b.kind, 0, b.d_low_mm, b.threshold_mm);
+    if (s_watch) {
+        printf("@Z,%" PRId64 ",%d\n", now_ms(), sensor + 1);
+        print_base(sensor, &b);
+    }
     arm_all();
 }
 
@@ -488,8 +531,13 @@ static void count_finish(int i)
     if (events_append(&r) != 0) {
         ESP_LOGE(TAG, "event store write failed");
     }
+    const int64_t start_ms = t->start_ms;
+    const unsigned max_h = t->max_height_mm, group = t->group;
     det_count_done(&s_cnt, (uint8_t)i);
     publish_status();
+    WATCH("@N,%" PRId64 ",%d,%" PRId64 ",%" PRIu32 ",%u,%u,%u,%u,%u,%" PRIu32 ",%" PRIu32 "\n", now_ms(), i + 1, start_ms, r.v,
+          r.min_dist_mm, max_h, (r.flags & DET_EV_FLAG_FIRST) ? 1 : 0, (r.flags & DET_EV_FLAG_STALE) ? 1 : 0, group,
+          events_counted(), events_animals());
     SAY("COUNT sensor %d: %" PRIu32 " ms, min %u mm, height %u mm, animal %s%s -> %" PRIu32 " events, %" PRIu32
         " animals\n",
         i + 1, r.v, r.min_dist_mm, r.height_mm, (r.flags & DET_EV_FLAG_FIRST) ? "new" : "same as neighbour",
@@ -512,6 +560,7 @@ static void on_detection(int i)
         const det_baseline_t *b = &s_st.base[i];
         if (tof_read(i, &m) == ESP_OK && det_is_detection(b, m.status, m.distance_mm)) {
             int64_t now = now_ms();
+            watch_sample(i, now, &m);
             bool fresh = now - s_live_seen_ms[i] > 2 * s_cfg.inter_measurement_ms + 50;
             s_live_seen_ms[i] = now;
             SAY("walktest sensor %d: %u mm (background %u, threshold %u)\n", i + 1, m.distance_mm, b->mean_mm,
@@ -529,8 +578,11 @@ static void on_detection(int i)
     if (counting() && s_cnt.t[i].active) {
         /* event already confirmed: every valid sample keeps it alive */
         vl53_meas_t m;
-        if (tof_read(i, &m) == ESP_OK && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
-            count_hit(i, m.distance_mm);
+        if (tof_read(i, &m) == ESP_OK) {
+            watch_sample(i, now_ms(), &m);
+            if (det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
+                count_hit(i, m.distance_mm);
+            }
         }
         tof_clear(i);
         return;
@@ -557,6 +609,7 @@ static void on_detection(int i)
     if (reason == REJ_NONE && s_cfg.confirm_count > 0 && s_cfg.inter_measurement_ms > FAST_CONFIRM_MS) {
         fast = tof_sample_mode(i, FAST_CONFIRM_MS) == ESP_OK;
     }
+    uint16_t d2 = 0; /* the confirmation sample (watch) */
     for (int c = 0; c < s_cfg.confirm_count && reason == REJ_NONE; c++) {
         if (!fast) {
             tof_clear(i);
@@ -567,7 +620,9 @@ static void on_detection(int i)
         uint32_t period = (uint32_t)s_cfg.inter_measurement_ms;
         uint32_t to = fast ? 2 * FAST_CONFIRM_MS + 10 /* first sample after a restart: up to 2 periods */
                            : period + period / 4 + 4;
-        if (tof_wait_sample(i, to, &m2) != ESP_OK || !det_is_detection(b, m2.status, m2.distance_mm)) {
+        esp_err_t w = tof_wait_sample(i, to, &m2);
+        d2 = w == ESP_OK ? m2.distance_mm : 0;
+        if (w != ESP_OK || !det_is_detection(b, m2.status, m2.distance_mm)) {
             reason = REJ_CONFIRM;
         }
         if (fast) {
@@ -591,6 +646,8 @@ static void on_detection(int i)
             triglog_add(LOG_REJECTED, (uint8_t)i, m.status, reason, m.distance_mm, b->threshold_mm);
             publish_status();
         }
+        watch_sample(i, t0 / 1000, &m);
+        WATCH("@X,%" PRId64 ",%d,%u,%u,%s,%u\n", now, i + 1, m.distance_mm, b->threshold_mm, k_rej_name[reason], d2);
         return;
     }
 
@@ -599,6 +656,7 @@ static void on_detection(int i)
         t_shut = take_photo(t0);
     }
 
+    watch_sample(i, t0 / 1000, &m); /* after the photo: printing must not delay it */
     if (counting()) {
         count_hit(i, m.distance_mm);
     }
@@ -620,6 +678,8 @@ static void on_detection(int i)
     clear_all();
     trigger_led();
     publish_status();
+    WATCH("@P,%" PRId64 ",%d,%u,%u,%lld,%lld\n", t0 / 1000, i + 1, m.distance_mm, b->threshold_mm,
+          (long long)((t_shut - t0) / 1000), (long long)((t_conf - t0) / 1000));
     if (s_st.service_mode) {
         printf("TRIGGER sensor %d: %u mm (threshold %u), shutter %lld ms after the first sample (confirmation %lld ms)\n",
                i + 1, m.distance_mm, b->threshold_mm, (long long)((t_shut - t0) / 1000), (long long)((t_conf - t0) / 1000));
@@ -651,7 +711,11 @@ static bool presence(uint8_t *sensor, uint16_t *dist)
                 continue;
             }
             vl53_meas_t m;
-            if (tof_read(i, &m) == ESP_OK && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
+            const bool ok = tof_read(i, &m) == ESP_OK;
+            if (ok) {
+                watch_sample(i, now_ms(), &m);
+            }
+            if (ok && det_is_detection(&s_st.base[i], m.status, m.distance_mm)) {
                 seen |= 1u << i;
                 d[i] = m.distance_mm;
                 if (counting()) {
@@ -680,15 +744,19 @@ static void series_step(void)
     uint16_t dist = 0;
     bool present = presence(&sensor, &dist);
     det_ser_params_t sp = ser_params();
+    const det_ser_state_t before = s_series.state;
+    const uint32_t n_before = s_series.count;
     det_ser_action_t act = det_series_check(&s_series, &sp, now_ms(), present, sensor, dist);
     switch (act) {
     case SER_ACT_TRIGGER:
         take_photo(esp_timer_get_time());
+        WATCH("@S,%" PRId64 ",%d,%u,%u\n", now_ms(), sensor + 1, dist, (unsigned)s_series.count);
         triglog_add(LOG_SERIES, sensor, 0, 0, dist, s_st.base[sensor].threshold_mm);
         trigger_led();
         publish_status();
         break;
     case SER_ACT_REARM:
+        WATCH("@R,%" PRId64 ",%u\n", now_ms(), (unsigned)n_before);
         clear_all();
         set_state(APP_STATE_READY);
         publish_status();
@@ -700,6 +768,9 @@ static void series_step(void)
         break;
     case SER_ACT_NONE:
     default:
+        if (before == SER_ACTIVE && s_series.state == SER_PAUSED) {
+            WATCH("@F,%" PRId64 ",%u\n", now_ms(), (unsigned)s_series.count); /* full: pause until clear */
+        }
         break;
     }
 }
@@ -892,15 +963,10 @@ static void live_stream(int max_s)
             }
         }
     }
-    printf("@I,%" PRId32 ",%" PRId32 ",%u,%u,%u\n", s_cfg.inter_measurement_ms, s_cfg.macro_period, mask,
-           BOARD_TOF_PITCH_MM, BOARD_TOF_FOV_DEG_X10);
-    /* what detection would do with these samples: the page simulates photos and counting */
-    printf("@C,%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 ",%" PRId32 "\n", s_cfg.mode, s_cfg.confirm_count,
-           s_cfg.series_interval_ms, s_cfg.series_max, s_cfg.count_gap_ms, s_cfg.count_merge_ms);
+    /* @C: what detection would do with these samples: the page simulates photos and counting */
+    print_info(&s_cfg, mask);
     for (int i = 0; i < BOARD_TOF_COUNT; i++) {
-        const det_baseline_t *b = &s_st.base[i];
-        printf("@B,%d,%s,%u,%u,%u,%u,%u,%u\n", i + 1, det_kind_name(b->kind), b->valid_pct, b->mean_mm, b->sd_x10,
-               b->d_low_mm, b->margin_mm, b->threshold_mm);
+        print_base(i, &s_st.base[i]);
     }
     const char *why = "timeout";
     int64_t t0 = now_ms(), end = t0 + (int64_t)max_s * 1000, last_keep = 0;
@@ -1155,6 +1221,34 @@ void app_get_config(app_config_t *out)
     portENTER_CRITICAL(&s_mux);
     *out = s_cfg;
     portEXIT_CRITICAL(&s_mux);
+}
+
+/* ---------------------------------------------------------------- watch (console task) */
+
+void app_watch_begin(void)
+{
+    app_config_t c;
+    app_status_t st;
+    app_get_config(&c);
+    app_get_status(&st);
+    printf("@W,%" PRId64 ",%s\n", now_ms(), app_state_name(st.state));
+    print_info(&c, st.present_mask);
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) {
+        print_base(i, &st.base[i]);
+    }
+    s_watch = true;
+}
+
+void app_watch_end(void)
+{
+    s_watch = false;
+}
+
+void app_watch_beat(void)
+{
+    app_status_t st;
+    app_get_status(&st);
+    printf("@H,%" PRId64 ",%s,%u\n", now_ms(), app_state_name(st.state), st.active_mask);
 }
 
 const char *app_state_name(app_state_t s)

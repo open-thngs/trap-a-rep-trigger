@@ -9,7 +9,9 @@
 #include <time.h>
 
 #include "app.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_console.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "events.h"
@@ -91,6 +93,44 @@ static int cmd_tof(int argc, char **argv)
 static int cmd_live(int argc, char **argv)
 {
     return run(APP_CMD_LIVE, arg_int(argc, argv, 1, 600), 0);
+}
+
+/* Detection runs as usual; every decision is reported as an @ line (page tools/live, view "Gerät").
+ * Any key but '.' stops; once a '.' came, 3 s without one stop too (page closed). */
+static int cmd_watch(int argc, char **argv)
+{
+    int64_t max_ms = (int64_t)arg_int(argc, argv, 1, 0) * 1000;
+    const char *why = "timeout";
+    int64_t t0 = esp_timer_get_time() / 1000, last_keep = 0, last_beat = 0;
+    app_watch_begin();
+    for (;;) {
+        uint8_t ch;
+        int64_t now = esp_timer_get_time() / 1000;
+        if (usb_serial_jtag_read_bytes(&ch, 1, pdMS_TO_TICKS(20)) > 0) {
+            if (ch != '.') {
+                why = "stopped";
+                break;
+            }
+            last_keep = now;
+        }
+        if (last_keep && now - last_keep > 3000) {
+            why = "no keepalive";
+            break;
+        }
+        if (max_ms > 0 && now - t0 >= max_ms) {
+            break;
+        }
+        if (now - last_beat >= 1000) {
+            app_watch_beat();
+            last_beat = now;
+        }
+    }
+    app_watch_end();
+    while (usb_serial_jtag_read_bytes(&(uint8_t){0}, 1, pdMS_TO_TICKS(30)) > 0) {
+        /* drop keepalives still on the way, they would end up on the command line */
+    }
+    printf("@E,%s\n", why);
+    return 0;
 }
 
 static int cmd_calibrate(int argc, char **argv)
@@ -514,6 +554,8 @@ void cmds_start(void)
         {.command = "tof", .help = "live measurements, then timing and noise", .hint = "[samples] [sensor 1-4] [q = summary only]", .func = cmd_tof},
         {.command = "live", .help = "data stream for the live page (tools/live), any key stops, no detection meanwhile",
          .hint = "[max seconds = 600]", .func = cmd_live},
+        {.command = "watch", .help = "detection as usual, every decision as an @ line (tools/live, view Gerät), any key stops",
+         .hint = "[max seconds = no limit]", .func = cmd_watch},
         {.command = "calibrate", .help = "new baseline for all sensors", .hint = "[-c = with countdown]",
          .func = cmd_calibrate},
         {.command = "factory_cal", .help = "offset (step 1, 100 mm) / cover glass crosstalk (step 2, farther target) calibration",
