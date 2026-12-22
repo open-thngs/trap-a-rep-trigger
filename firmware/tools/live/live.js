@@ -791,12 +791,13 @@ function drawTop(cur) {
     setA(t.spot, { cx: x, cy, r, visibility: "visible", fill: c.ok ? rampColor(colorT(d)) : "url(#hatchT)", "fill-opacity": c.ok ? 0.8 : 1 });
     const below = c.ok && thr > 0 && c.d < thr;
     setA(t.ring, { cx: x, cy, r: r + 3, visibility: below ? "visible" : "hidden" });
+    setA(t.sub, { "font-weight": below ? 600 : 400 });
     setA(t.hit, { cx: x, cy, r: Math.max(r, 18) });
     t.val.textContent = c.ok ? `${Math.round(c.d)} mm` : `ungültig (${c.st})`;
     const h = g && c.ok ? g - c.d : null;
-    t.sub.textContent = below ? `▼ ${Math.round(h)} mm hoch`
-      : h != null && h >= 3 ? `${Math.round(h)} mm hoch`
-      : h != null && h <= -10 ? "tiefer als Boden" : (g && c.ok ? "Boden" : "");
+    /* height above the ground, short so that neighbouring labels do not overlap (40 mm apart) */
+    t.sub.textContent = h != null && (below || h >= 3) ? `+${Math.round(h)} mm`
+      : h != null && h <= -10 ? `−${Math.round(-h)} mm` : (g && c.ok ? "Boden" : "");
   }
   const bl = 20 * s;
   setA(scaleBar, { x1: 4, y1: 10, x2: 4 + bl, y2: 10 });
@@ -888,6 +889,7 @@ function drawLegend() {
     `<span class="num">${lo} … ${hi} mm${lo > 0 ? " (näher: dunkelste Farbe)" : ""}${set.max === "auto" ? " · automatisch" : ""}</span>` +
     `<span>${sym('<circle cx="10" cy="7" r="6" fill="none" stroke="var(--text-3)" stroke-width="1.5" stroke-dasharray="4 3"/>')} Boden aus der Kalibrierung</span>` +
     `<span>${sym('<circle cx="10" cy="7" r="5.5" fill="none" stroke="var(--text)" stroke-width="2.5"/>')} unter der Auslöseschwelle</span>` +
+    `<span><b>+12 mm</b> Höhe über dem Boden</span>` +
     `<span>${sym('<circle cx="10" cy="7" r="6" fill="url(#hatchT)" stroke="var(--unknown)"/>')} ungültige Messung</span>`;
 }
 
