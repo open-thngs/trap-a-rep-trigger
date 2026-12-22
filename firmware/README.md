@@ -256,24 +256,33 @@ they are the complete record.
 ### Viewing a counting export
 
 Open [`tools/viewer/reptrap-viewer.html`](tools/viewer/reptrap-viewer.html) in a browser and drop
-the CSV onto it. It works offline; the file is not uploaded anywhere. It shows totals split into
-small / large animals (adjustable height limit), activity over time or per hour of the day, a
-zoomable timeline per sensor (pointing at an event highlights all events of the same animal),
-the height distribution, events per sensor and a sortable table. Filters: time range, devices,
-sensors, size, minimum duration, stale events. "Gefilterte CSV speichern" saves the filtered events.
+the CSV onto it. It works offline; the file is not uploaded anywhere. Left: files, views, filters;
+right: the selected view (keys 1–3):
 
-Several files can be loaded at once or added later ("+ Dateien hinzufügen", or drop more files):
+- **Übersicht**: totals split into small / large animals (adjustable height limit), activity over
+  time or per hour of the day ("Tagesprofil"), the height distribution and events per sensor.
+- **Zeitachse**: every sensor event on a zoomable timeline, one row per sensor (mouse wheel zooms,
+  dragging moves, double click shows everything). Pointing at an event highlights all events of
+  the same animal. "Ausschnitt als Zeitraum" turns the visible part into the time filter.
+- **Tabelle**: animals or single sensor events, sortable.
+
+Filters: time range, devices, sensors, size, minimum duration, stale events. Wrong values are
+marked at the field and not applied; Enter applies a value. "Gefilterte CSV speichern" saves the
+filtered events. The browser keeps the loaded files and all settings (localStorage), so the page
+opens again where it was left; "Alles zurücksetzen" (click twice) removes both.
+
+Several files can be loaded at once or added later ("Weitere Dateien hinzufügen", or drop more files):
 consecutive exports and exports of several devices are combined, events contained in more than
 one file count once. With several devices the timeline has one row per device and sensor. An
 animal whose first event is in a file that is not loaded is shown but not counted (it was counted
 in that file). Exports of older firmware (without `device` / `first`) still load.
 
 "Tiere zusammenfassen" decides which sensor events are one animal. "wie vom Gerät" uses the
-`animal` column. "hier berechnen" redoes it from the single sensor events with the same rule
+`animal` column. "hier neu berechnen" redoes it from the single sensor events with the same rule
 as the firmware (a neighbour sensor saw something at most *Zeitfenster* before the event
 started), but adjustable afterwards: time window, how far apart the sensors may be, a maximum
 height difference, and devices standing side by side (sensor 4 of one next to sensor 1 of the
-next; their clocks agree to about a second, hence the extra tolerance). The heading shows both
+next; their clocks agree to about a second, hence the extra tolerance). The section shows both
 counts for comparison.
 
 ### Live view of the sensors
@@ -411,6 +420,7 @@ components/
   rt_camera rt_led rt_power
 test/host            unit tests (gcc)
 tools/reptrap        PC command line tool (Python, pyserial)
+tools/viewer         offline viewer for counting exports (page, viewer.css, viewer.js)
 tools/live           live view of the sensors over USB (page, live.css, live.js; Web Serial)
 tools/shared         look and helpers of both pages (ui.css, ui.js)
 ```
