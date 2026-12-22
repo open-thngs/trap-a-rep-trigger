@@ -11,7 +11,7 @@ Files: pcb/docs/* README.md
 Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
 License: CC-BY-SA-4.0
 
-Files: src/* lib/* include/* test/*
+Files: archive/src/* lib/* include/* test/*
 Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
 License: GPL-3.0-or-later
 
