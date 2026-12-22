@@ -8,8 +8,11 @@
  *   @E,<reason>
  * The page sends "." every second as keepalive and any other key to stop.
  *
- * Sections: settings · data · automatic scales · trigger simulation · serial · demo · saved session ·
- *           view: live · view: height & noise · view: simulation · views and keys · main loop
+ * The firmware command "watch" (views of the group "Gerät"): see the section "the device at work".
+ *
+ * Sections: settings · data · automatic scales · trigger simulation · the device at work · serial · demo ·
+ *           saved session · view: live · view: height & noise · timelines (simulation, device at work) ·
+ *           views and keys · main loop
  */
 "use strict";
 const { $, toast, fmt, css, tipRow, tipHead, sizeCanvas } = ui;
@@ -18,7 +21,7 @@ const store = ui.store("reptrap-live");
 const SVGNS = "http://www.w3.org/2000/svg";
 
 /* ================================================================ settings (saved automatically) */
-const DEFAULTS = { view: "live", smooth: "5", shift: "0", max: "auto", range: "0", wf: "v", hmax: "auto", mode: "dev", confirm: "dev" };
+const DEFAULTS = { view: "live", smooth: "5", shift: "0", max: "auto", range: "0", wf: "v", hmax: "auto", wwin: "30000" };
 let set = { ...DEFAULTS, ...store.get("settings", {}) };
 const settingEls = [...document.querySelectorAll("[data-setting]")];
 function saveSettings() {
@@ -52,7 +55,7 @@ for (const e of settingEls) {
   });
 }
 function onSetting(k) {
-  if (k === "shift" || k === "mode" || k === "confirm") simReplay();
+  if (k === "shift") simReplay();
   if (k === "max") autoMax.reset();
   if (k === "hmax") autoH.reset();
   if (k === "wf") wfLayout();
@@ -67,11 +70,13 @@ const KEEP_MS = 60000;                                 /* samples kept: curves, 
 const DEF_DEV = { mode: 0, confirm: 1, serInt: 3000, serMax: 20, gap: 1000, merge: 300, known: false };
 let pitch = 40, fovX10 = 180, tanHalf = Math.tan(9 * Math.PI / 180);
 let S, cfg, dev, clockOff, lastT, sim, savedAt = null;
+/* after a pause on the same connection the samples continue: device time + tOff */
+let tOff = 0, lastHost = null, keepNext = false, replayNext = false;
 
 function setFov(x10) { fovX10 = x10 || 180; tanHalf = Math.tan(fovX10 / 20 * Math.PI / 180); }
 function resetData() {
   S = Array.from({ length: N }, () => ({ present: false, base: null, samples: [] }));
-  cfg = null; dev = { ...DEF_DEV }; clockOff = null; lastT = null; savedAt = null;
+  cfg = null; dev = { ...DEF_DEV }; clockOff = null; lastT = null; savedAt = null; tOff = 0; lastHost = null;
   autoMax.reset(); autoH.reset();
   simReset();
 }
@@ -93,6 +98,7 @@ function addSample(i, s) {
     if (cut > 0) x.samples.splice(0, cut);
   }
   if (lastT == null || s.t > lastT) lastT = s.t;
+  lastHost = s.host;
   noteClock(s);
   simFeed(i, s);
 }
@@ -194,12 +200,14 @@ function colorT(d) {
    count_merge_ms -> same animal. Not simulated: stale objects / re-baseline after minutes. */
 function simParams() {
   return {
-    mode: set.mode === "dev" ? dev.mode : +set.mode, confirm: set.confirm === "dev" ? dev.confirm : +set.confirm,
+    mode: dev.mode, confirm: dev.confirm,
     serInt: dev.serInt, serMax: dev.serMax, gap: dev.gap, merge: dev.merge, win: Math.min(1500, (cfg ? cfg.im : 100) + 69),
   };
 }
+/* what the simulation depends on: when it changes, the kept samples are computed again */
+const simSig = () => JSON.stringify([dev, shift(), S.map((x) => x.base && x.base.thr)]);
 function simReset() {
-  sim = { P: simParams(), ser: { state: 0 }, pend: [null, null, null, null], tr: [null, null, null, null], nextGroup: 1,
+  sim = { sig: simSig(), P: simParams(), ser: { state: 0 }, pend: [null, null, null, null], tr: [null, null, null, null], nextGroup: 1,
           log: [], ev: [], n: { photo: 0, series: 0, reject: 0, events: 0, animals: 0 }, since: null };
 }
 /* new parameters: compute again over the samples that are still kept */
@@ -275,11 +283,123 @@ function simFeed(i, s) {
   if (P.confirm > 0) sim.pend[i] = { need: P.confirm, s0: s }; else simAccept(i, s, s);
 }
 
-/* ================================================================ serial */
+/* ================================================================ the device at work (firmware command "watch")
+   Detection runs as usual; the device reports what it decides (t = ms since boot):
+     @W,t,state  then @I, @C, @B x4 (header)       @H,t,state,active_mask   every second
+     @D,t,sensor,dist,status                       a sample the device evaluated
+     @P,t,sensor,dist,thr,shutter_ms,confirm_ms    photo
+     @X,t,sensor,dist,thr,reason,d2                rejected (status | distance | i2c | confirm)
+     @S,t,sensor,dist,k  @F,t,n  @R,t,n            series photo, series full, series over (area clear)
+     @Z,t,sensor + @B                              unchanged object becomes the new background
+     @N,t_end,sensor,start,dur,min_mm,height_mm,first,stale,group,events,animals   counted event
+     @B x4 after the header                        ground measured again
+   Kept while the page is open, also across switching to the live views (the gaps are marked). */
+const W_KEEP = 600000;
+const WATCH_LINES = new Set(["@H", "@D", "@P", "@X", "@S", "@F", "@R", "@Z", "@N"]);
+let W;
+function watchReset() {
+  W = { off: null, lastT: null, endT: null, hdr: false, state: null, active: 0, since: null, gaps: [],
+        samples: Array.from({ length: N }, () => []), log: [], ev: [], open: [null, null, null, null], zNext: -1,
+        n: { photo: 0, series: 0, reject: 0, events: 0, animals: 0 }, total: null };
+}
+watchReset();
+/* "now" in device time; while not watching it stands still where watching ended */
+const wNow = () => (W.off == null ? 0 : mode === "watch" ? performance.now() - W.off : (W.endT ?? W.lastT ?? 0));
+const wClock = (t) => { const off = performance.now() - t; if (W.off == null || off < W.off) W.off = off; else W.off += (off - W.off) * 0.01; };
+const wSeen = (t) => { if (W.lastT == null || t > W.lastT) W.lastT = t; };
+const wWall = (t) => new Date(Date.now() - (performance.now() - (t + (W.off || 0))));
+function wLog(e) { W.log.push(e); if (W.log.length > 500) W.log.shift(); }
+function watchBegin(t, state) {
+  if (W.lastT != null && t < W.lastT - 2000) watchReset();   /* the device restarted */
+  if (W.endT != null && t > W.endT) W.gaps.push([W.endT, t]);
+  while (W.gaps.length && W.gaps[0][1] < t - W_KEEP) W.gaps.shift();
+  W.endT = null; W.hdr = false; W.state = state; W.zNext = -1;
+  if (W.since == null) W.since = t;
+  inWatch = true;
+  wClock(t); wSeen(t);
+}
+function watchEnd() { if (W.off != null) W.endT = Math.max(W.lastT ?? 0, performance.now() - W.off); }
+function watchBase(i) {
+  if (!W.hdr) return;                                    /* the header */
+  if (W.zNext === i) {
+    W.zNext = -1;
+    const z = W.log.slice().reverse().find((e) => e.kind === "rebase" && e.sensor === i);
+    if (z) z.thr = S[i].base.thr;
+    return;
+  }
+  const last = W.log[W.log.length - 1], now = wNow();
+  if (!(last && last.kind === "cal" && now - last.t < 3000)) wLog({ kind: "cal", t: now });
+}
+const wDet = (i, d, st) => { const b = S[i].base; return !!b && b.thr > 0 && st === 0 && d > 0 && d < b.thr; };
+function watchLine(f) {
+  const k = f[0], t = +f[1], i = +f[2] - 1, ok = i >= 0 && i < N;
+  if (k === "@H") {
+    wClock(t); wSeen(t); W.hdr = true;
+    const changed = W.state !== f[2];
+    W.state = f[2]; W.active = +f[3];
+    if (changed && typeof renderDevice === "function") renderDevice();
+    return;
+  }
+  if (!isFinite(t)) return;
+  wSeen(t);
+  if (k === "@D" && ok) {
+    const s = { t, d: +f[3], st: +f[4] }, a = W.samples[i];
+    s.det = wDet(i, s.d, s.st);                          /* with the threshold the device had then */
+    a.push(s);
+    if (a.length % 256 === 0) { const cut = a.findIndex((q) => q.t >= t - W_KEEP); if (cut > 0) a.splice(0, cut); }
+    if (dev.mode !== 0 && s.det) {          /* an event that is still running (counting) */
+      const o = W.open[i];
+      if (o && t - o.last <= dev.gap + 200) { o.last = t; o.n++; o.minD = Math.min(o.minD, s.d); }
+      else W.open[i] = { sensor: i, start: t, last: t, n: 1, minD: s.d, active: true };
+    }
+  } else if (k === "@P" && ok) {
+    W.n.photo++;
+    wLog({ kind: "photo", sensor: i, t, d: +f[3], thr: +f[4], shut: +f[5], conf: +f[6] });
+  } else if (k === "@S" && ok) {
+    W.n.photo++; W.n.series++;
+    wLog({ kind: "series", sensor: i, t, d: +f[3], k: +f[4] });
+  } else if (k === "@F") wLog({ kind: "full", t, n: +f[2] });
+  else if (k === "@R") wLog({ kind: "clear", t, n: +f[2] });
+  else if (k === "@X" && ok) {
+    W.n.reject++;
+    if (W.open[i] && W.open[i].n <= 1) W.open[i] = null;  /* that sample did not start an event */
+    wLog({ kind: "reject", sensor: i, t, d: +f[3], thr: +f[4], why: f[5], d2: +f[6] });
+  } else if (k === "@Z" && ok) {
+    W.zNext = i;
+    wLog({ kind: "rebase", sensor: i, t, thr: null });
+  } else if (k === "@N" && f.length >= 12 && ok) {
+    const e = { sensor: i, start: +f[3], last: +f[3] + +f[4], minD: +f[5], maxH: +f[6], first: f[7] === "1", stale: f[8] === "1", group: +f[9] };
+    W.ev.push(e);
+    if (W.ev.length > 400) W.ev.shift();
+    W.open[i] = null;
+    W.n.events++;
+    if (e.first) W.n.animals++;
+    W.total = { events: +f[10], animals: +f[11] };
+    wLog({ kind: "event", sensor: i, t: e.start, tr: e });
+  }
+}
+/* the tiles count from here; the device's own totals stay */
+function watchClearCounts() {
+  W.n = { photo: 0, series: 0, reject: 0, events: 0, animals: 0 };
+  W.log = []; W.ev = []; W.since = wNow() || null;
+}
+
+/* ================================================================ serial
+   Two streams on one port. The views of the group "Live" use "live" (the device only measures and
+   does not trigger), the views of the group "Gerät" use "watch" (the device works as usual and
+   reports every decision). Switching the view switches the stream. All changes of the stream run
+   one after the other through devQueue (device.js uses it for its commands, too). */
 const enc = new TextEncoder();
 let port = null, reader = null, writer = null, keepTimer = null, demoTimer = null;
-let mode = "off", demoPaused = false;                  /* off | wait | live | paused | demo | saved */
-let tail = "", promptSeen = false, gotHeader = false;
+let mode = "off", demoPaused = false;                  /* off | wait | live | watch | paused | demo | saved */
+let tail = "", promptSeen = false, gotHeader = false, freshConnect = false;
+let rawHook = null, quietPause = false;          /* device.js: console commands on the same port */
+let inWatch = false, resumeLater = false;
+let devChain = Promise.resolve();
+const devQueue = (fn) => { const p = devChain.then(fn); devChain = p.catch(() => {}); return p; };
+const STREAM_OF = { live: "live", noise: "live", sim: "live", events: "watch", device: "watch" };
+const wantStream = () => STREAM_OF[set.view] || "live";
+const streaming = () => mode === "live" || mode === "watch";
 
 const MODE_TXT = ["Foto", "Zählen", "Foto und Zählen"];
 const dateTxt = (ms) => new Date(ms).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -288,18 +408,23 @@ function setState(m, text, sub) {
   mode = m;
   $("state").textContent = text;
   $("state-sub").textContent = sub || "";
-  $("dot").className = "dot" + (m === "live" || m === "demo" ? " on" : m === "wait" ? " wait" : "");
+  $("dot").className = "dot" + (m === "live" || m === "watch" || m === "demo" ? " on" : m === "wait" ? " wait" : "");
   const connected = !!port;
   $("connect").textContent = connected ? "Trennen" : "Gerät verbinden";
   $("connect").classList.toggle("btn-primary", !connected);
-  $("pause").disabled = !((connected && (m === "live" || m === "paused")) || m === "demo" || demoPaused);
-  $("pause").textContent = m === "live" || m === "demo" ? "Pause" : "Weiter";
+  $("pause").disabled = !((connected && (streaming() || m === "paused")) || m === "demo" || demoPaused);
+  $("pause").textContent = streaming() || m === "demo" ? "Pause" : "Weiter";
   $("demo").disabled = connected;
   $("demo").textContent = m === "demo" || demoPaused ? "Demo beenden" : "Demo";
+  /* what the device does right now, always in view */
   const src = $("source");
   src.hidden = m === "off";
-  src.textContent = m === "demo" || demoPaused ? "Demo · simulierte Werte" : m === "saved" ? "Aufnahme vom " + dateTxt(savedAt) : m === "paused" ? "pausiert" : m === "wait" ? "verbinde …" : "Gerät live";
+  src.className = "pill" + (m === "live" ? " warn" : m === "watch" ? " ok" : "");
+  src.textContent = m === "demo" || demoPaused ? "Demo · simulierte Werte" : m === "saved" ? "Aufnahme vom " + dateTxt(savedAt)
+    : m === "live" ? "Live-Messung · Gerät löst nicht aus" : m === "watch" ? "Gerät arbeitet normal"
+    : m === "paused" ? (connected ? "pausiert · Gerät arbeitet normal" : "pausiert") : m === "wait" ? "verbinde …" : "getrennt";
   updateDevInfo();
+  if (typeof renderDevice === "function") renderDevice();
 }
 function updateDevInfo() {
   $("devinfo").textContent = cfg
@@ -320,9 +445,25 @@ function onLine(l) {
   const f = l.split(",");
   if (f[0] === "@L" && f.length >= 8) {
     const i = +f[1] - 1;
-    if (i >= 0 && i < N) addSample(i, { t: +f[2], d: +f[3], status: +f[4], sigma: +f[5], signal: +f[6], ambient: +f[7], host: performance.now() });
+    if (replayNext) { replayNext = false; if (simSig() !== sim.sig) simReplay(); }   /* new thresholds / settings: the kept samples again */
+    if (i >= 0 && i < N) addSample(i, { t: +f[2] + tOff, d: +f[3], status: +f[4], sigma: +f[5], signal: +f[6], ambient: +f[7], host: performance.now() });
+  } else if (f[0] === "@W" && f.length >= 3) {
+    watchBegin(+f[1], f[2]);
+    gotHeader = true;
+    clearInterval(keepTimer);
+    keepTimer = setInterval(() => send(".").catch(() => {}), 1000);
+    setState("watch", "Gerät arbeitet", "Es erkennt und löst aus wie im Feld; die Seite zeigt jede Entscheidung.");
+  } else if (f[0] === "@I" && f.length >= 6 && inWatch) {
+    cfg = { ...(cfg || {}), im: +f[1], macro: +f[2], mask: +f[3], demo: false };
+    pitch = +f[4] || 40;
+    setFov(+f[5]);
+    for (let i = 0; i < N; i++) S[i].present = !!(cfg.mask & (1 << i));
+  } else if (inWatch && WATCH_LINES.has(f[0])) {
+    watchLine(f);
   } else if (f[0] === "@I" && f.length >= 6) {
-    resetData();
+    if (keepNext && lastT != null && cfg && !cfg.demo) tOff = lastT + Math.max(1, performance.now() - (lastHost ?? performance.now()));
+    else resetData();
+    keepNext = false; replayNext = true;
     cfg = { im: +f[1], macro: +f[2], mask: +f[3] };
     pitch = +f[4] || 40;
     setFov(+f[5]);
@@ -334,13 +475,29 @@ function onLine(l) {
     setState("live", "live", "Das Gerät sendet Messwerte.");
   } else if (f[0] === "@C" && f.length >= 7) {
     dev = { mode: +f[1], confirm: +f[2], serInt: +f[3], serMax: +f[4], gap: +f[5], merge: +f[6], known: true };
-    simReset();
     updateDevInfo();
   } else if (f[0] === "@B" && f.length >= 9) {
     const i = +f[1] - 1;
     if (i >= 0 && i < N) S[i].base = { kind: f[2], valid: +f[3], mean: +f[4], sd: +f[5] / 10, low: +f[6], margin: +f[7], thr: +f[8] };
+    if (i >= 0 && i < N && inWatch) watchBase(i);
   } else if (f[0] === "@E") {
     clearInterval(keepTimer);
+    const was = inWatch ? "watch" : "live";
+    if (inWatch) watchEnd();
+    inWatch = false;
+    if (quietPause) { if (was === "live") saveSession(false); setState("paused", "Befehl …", "Das Gerät bekommt einen Befehl."); return; }
+    if (f[1] === "no keepalive" && port) {               /* the page was in the background (timers slowed down) */
+      if (was === "live") saveSession(false);
+      setState("paused", "unterbrochen", "Die Seite war im Hintergrund. Es geht weiter, sobald sie wieder sichtbar ist.");
+      resumeLater = true;
+      if (document.visibilityState === "visible") setTimeout(resumeStream, 300);
+      return;
+    }
+    if (was === "watch") {
+      setState("paused", "pausiert", "Das Gerät arbeitet normal weiter, die Seite zeigt es gerade nicht.");
+      toast(f[1] === "stopped" ? "Beobachtung pausiert. Das Gerät arbeitet normal weiter." : "Beobachtung beendet (" + f[1] + ").", "info");
+      return;
+    }
     const why = { stopped: "angehalten", timeout: "nach 10 Minuten automatisch beendet", "no keepalive": "Verbindung unterbrochen",
                   "no sensor": "kein Sensor gefunden" }[f[1]] || f[1];
     const saved = saveSession(true);
@@ -360,6 +517,7 @@ async function readLoop() {
           const { value, done } = await reader.read();
           if (done) break;
           const txt = dec.decode(value, { stream: true });
+          if (rawHook) rawHook(txt);
           tail = (tail + txt).slice(-300);
           if (tail.includes("reptrap>")) { promptSeen = true; tail = ""; }
           buf += txt;
@@ -374,8 +532,11 @@ async function readLoop() {
   }
 }
 
-async function startLive() {
-  setState("wait", "verbinde …", "Warte auf das Gerät (nach einem Neustart bis zu 30 s).");
+/* starts the stream the current view needs; call it through devQueue */
+async function startStream(quiet) {
+  const kind = wantStream();
+  setState("wait", quiet ? "startet wieder …" : "verbinde …", quiet ? (kind === "live" ? "Die Messwerte laufen gleich weiter." : "Gleich zeigt die Seite wieder, was das Gerät tut.")
+    : "Warte auf das Gerät (nach einem Neustart bis zu 30 s).");
   promptSeen = false; gotHeader = false;
   for (let k = 0; k < 30 && !promptSeen; k++) {          /* the device may be booting (up to ~10 s) */
     await send("\r");
@@ -387,17 +548,35 @@ async function startLive() {
     toast("Das Gerät antwortet nicht. Ist es eingeschaltet und läuft die RepTrap-Firmware?", "error");
     return;
   }
-  await send("live\r");
-  if (await waitFor(() => gotHeader, 4000)) toast("Verbunden. Die Messwerte laufen.", "success");
-  else {
-    setState("paused", "Befehl fehlt", "Die Firmware kennt den Befehl „live“ nicht.");
-    toast("Das Gerät kennt den Befehl „live“ nicht. Bitte die aktuelle Firmware flashen.", "error");
+  if (typeof devOnPrompt === "function") await devOnPrompt();   /* settings and state, fresh each time */
+  if (kind === "live") { keepNext = !freshConnect; freshConnect = false; }
+  await send(kind + "\r");
+  if (await waitFor(() => gotHeader, 4000)) {
+    if (!quiet) toast(kind === "live" ? "Verbunden. Die Messwerte laufen." : "Verbunden. Die Seite zeigt, was das Gerät tut.", "success");
+  } else {
+    setState("paused", "Befehl fehlt", `Die Firmware kennt den Befehl „${kind}“ nicht.`);
+    toast(`Das Gerät kennt den Befehl „${kind}“ nicht. Bitte die aktuelle Firmware flashen.`, "error");
   }
 }
-async function stopLive() {
+async function stopStream() {
   clearInterval(keepTimer);
-  if (mode === "live") { await send("q"); await waitFor(() => mode !== "live", 1500); }
+  if (streaming()) { await send("q"); await waitFor(() => !streaming(), 1500); }
 }
+/* the view changed: the stream follows (live views: "live", device views: "watch") */
+function syncStream() {
+  if (!port) return;
+  devQueue(async () => {
+    if (!port || mode === wantStream()) return;
+    quietPause = true;
+    try { await stopStream(); } finally { quietPause = false; }
+    if (port) await startStream(true);
+  });
+}
+function resumeStream() {
+  resumeLater = false;
+  if (port && !streaming()) devQueue(async () => { if (port && !streaming()) await startStream(true); });
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && resumeLater) resumeStream(); });
 
 async function connect() {
   if (!("serial" in navigator)) { $("nosupport").hidden = false; toast("Dieser Browser unterstützt kein Web Serial. Bitte Chrome oder Edge nutzen.", "error"); return; }
@@ -415,30 +594,34 @@ async function connect() {
   /* RTS with DTR low resets the ESP32-S3: release RTS first, then DTR */
   try { await port.setSignals({ requestToSend: false }); await port.setSignals({ dataTerminalReady: false }); } catch (e) { /* not supported */ }
   writer = port.writable.getWriter();
+  freshConnect = true;
+  watchReset();                                          /* maybe another device */
   readLoop();
-  await startLive();
+  await devQueue(() => startStream());
 }
 async function closePort() {
   clearInterval(keepTimer);
   if (mode === "live") saveSession(true);
+  if (inWatch) { watchEnd(); inWatch = false; }
   const p = port; port = null;
   try { if (reader) await reader.cancel(); } catch (e) { /* closed */ }
   try { if (writer) { writer.releaseLock(); writer = null; } } catch (e) { /* closed */ }
   try { if (p) await p.close(); } catch (e) { /* closed */ }
+  if (typeof devOnClose === "function") devOnClose();
   if (lastT != null && cfg && !cfg.demo) { savedAt = savedAt || Date.now(); setState("saved", "getrennt", "Die letzten Messwerte bleiben sichtbar."); }
   else setState("off", "nicht verbunden", "Gerät per USB anschließen und verbinden.");
 }
 async function disconnect() {
-  try { await stopLive(); } catch (e) { /* gone */ }
+  try { await stopStream(); } catch (e) { /* gone */ }
   await closePort();
-  toast("Getrennt. Das Gerät erkennt wieder normal.", "success");
+  toast("Getrennt. Das Gerät arbeitet normal.", "success");
 }
 
 $("connect").onclick = () => (port ? disconnect() : connect());
 $("pause").onclick = async () => {
   if (mode === "demo") { stopDemo(); demoPaused = true; setState("paused", "Demo pausiert", "Weiter setzt die Demo fort."); toast("Demo pausiert.", "info"); return; }
   if (demoPaused && !port) { startDemo(); return; }
-  if (mode === "live") await stopLive(); else if (port) await startLive();
+  if (streaming()) await devQueue(() => stopStream()); else if (port) await devQueue(() => startStream());
 };
 if ("serial" in navigator) {
   navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { toast("Das Gerät wurde abgezogen.", "error"); closePort(); } });
@@ -446,7 +629,7 @@ if ("serial" in navigator) {
   $("nosupport").hidden = false;
   $("connect").disabled = true;
 }
-addEventListener("pagehide", () => { if (mode === "live") { saveSession(false); send("q").catch(() => {}); } });
+addEventListener("pagehide", () => { if (streaming()) { if (mode === "live") saveSession(false); send("q").catch(() => {}); } });
 
 /* ================================================================ demo */
 function startDemo() {
@@ -479,6 +662,7 @@ function startDemo() {
     }
   }, 12);
   setState("demo", "Demo", "Simulierte Werte, kein Gerät nötig.");
+  if (typeof devOnDemo === "function") devOnDemo();
   toast("Demo gestartet: ein simuliertes Tier läuft alle 10 s durch.", "success");
 }
 function stopDemo(quiet) { clearInterval(demoTimer); demoTimer = null; if (quiet) demoPaused = false; }
@@ -495,7 +679,7 @@ function saveSession(withToast) {
   if (!cfg || cfg.demo || lastT == null) return false;
   savedAt = Date.now();
   const data = {
-    v: 1, savedAt, cfg, dev, pitch, fovX10, present: S.map((x) => x.present), base: S.map((x) => x.base),
+    v: 1, savedAt, cfg, dev, dv: typeof devSnapshot === "function" ? devSnapshot() : null, pitch, fovX10, present: S.map((x) => x.present), base: S.map((x) => x.base),
     samples: S.map((x) => x.samples.map((s) => [Math.round(s.t), s.d, s.status, s.sigma, s.signal, s.ambient])),
   };
   if (store.set("session", data)) return true;
@@ -515,6 +699,7 @@ function restoreSession() {
   mode = "saved";                                        /* keeps the time still while replaying */
   for (const [i, s] of all) addSample(i, s);
   savedAt = d.savedAt;
+  if (typeof devRestore === "function") devRestore(d.dv);
   setState("saved", "gespeicherte Aufnahme", "Die letzten 60 s vom " + dateTxt(savedAt) + ". Verbinden startet neu.");
   return true;
 }
@@ -901,90 +1086,172 @@ function curveTip() {
     tipRow("Signal", best.signal + " kcps") + tipRow("Schwelle", thrOf(i) ? (g - thrOf(i)) + " mm hoch" : "–"), hover.x, hover.y);
 }
 
-/* ================================================================ view: trigger simulation */
-const SIM_WIN = 30000, SIM_L = 72;
-const sc = $("sc"), scx = sc.getContext("2d");
+/* ================================================================ timelines: simulation and the device at work
+   Upright like the device: time axis on the left (now at the top), then the camera, then sensors 1-4. */
+const SIM_WIN = 30000;
+const STATE_TXT = { ready: "bereit", calibrating: "misst den Boden", series: "Fotoserie läuft", walktest: "Gehtest läuft" };
+const REJ_TXT = { status: "erste Messung ungültig", distance: "erste Messung nicht unter der Schwelle", i2c: "Lesefehler (I2C)",
+                  confirm: "Bestätigung nicht unter der Schwelle" };
+const relT = (t, now = viewNow()) => "vor " + fmt(Math.max(0, now - t) / 1000, 1) + " s";
+const ago = (ms) => (ms < 60000 ? "−" + Math.round(ms / 1000) + " s" : "−" + fmt(ms / 60000, ms % 60000 ? 1 : 0) + " min");
+/* src = { now, win, mode, bars: per sensor [[t0, t1], ...], ev, log, gaps, rel(t) }; returns the hover areas */
+function drawTimeline(cv, src, C) {
+  const hits = [];
+  if (!sizeCanvas(cv)) return hits;
+  const x = cv.getContext("2d"), dpr = devicePixelRatio || 1, CW = cv.width, CH = cv.height, now = src.now, win = src.win;
+  const axisW = 44 * dpr, camW = 44 * dpr, headH = 20 * dpr, gap = 6 * dpr;
+  const colW = (CW - axisW - camW - gap) / N, colX = (i) => axisW + camW + gap + i * colW;
+  const Y = (t) => headH + (now - t) / win * (CH - headH);
+  const camX = axisW + camW / 2, sx0 = colX(0), sx1 = colX(N);
+  x.clearRect(0, 0, CW, CH);
+  x.font = `${12 * dpr}px ${C.font}`; x.textBaseline = "middle";
+  /* heads and time grid */
+  x.fillStyle = C.text3; x.textAlign = "center";
+  x.fillText("Kamera", camX, headH / 2);
+  for (let i = 0; i < N; i++) x.fillText("Sensor " + (i + 1), colX(i) + colW / 2, headH / 2);
+  const step = win <= 30000 ? 10000 : win <= 120000 ? 30000 : 120000;
+  x.strokeStyle = C.grid; x.lineWidth = dpr; x.textAlign = "right";
+  for (let k = 0; k * step <= win; k++) {
+    const gy = Math.min(CH - dpr, Y(now - k * step));
+    x.beginPath(); x.moveTo(axisW, gy); x.lineTo(CW, gy); x.stroke();
+    x.fillText(k ? ago(k * step) : "jetzt", axisW - 6 * dpr, Math.max(headH + 6 * dpr, Math.min(CH - 6 * dpr, gy)));
+  }
+  for (let i = 0; i <= N; i++) { const gx = Math.round(colX(i)) - 0.5; x.beginPath(); x.moveTo(gx, headH); x.lineTo(gx, CH); x.stroke(); }
+  x.save(); x.beginPath(); x.rect(axisW, headH, CW - axisW, CH - headH); x.clip();
+  for (const [g0, g1] of src.gaps || []) {                /* not watched: the page showed the live views */
+    if (g1 < now - win || g0 > now) continue;
+    const y0 = Y(g1), y1 = Y(g0);
+    x.fillStyle = C.grid; x.fillRect(axisW, y0, CW - axisW, y1 - y0);
+    if (y1 - y0 > 18 * dpr) { x.fillStyle = C.text3; x.textAlign = "center"; x.fillText("nicht beobachtet", (sx0 + sx1) / 2, (y0 + y1) / 2); }
+    hits.push({ x0: axisW / dpr, x1: CW / dpr, y0: y0 / dpr, y1: y1 / dpr, html: () => tipHead("Nicht beobachtet") +
+      `<div>Die Seite zeigte die Live-Ansichten (${fmt((g1 - g0) / 1000, 0)} s). Was das Gerät in der Zeit tat, steht in der Zählung des Geräts.</div>` });
+  }
+  const light = rampColor(0.22), strong = rampColor(0.85);
+  x.fillStyle = light;                                   /* measurements below the threshold */
+  for (let i = 0; i < N; i++) {
+    const bx = colX(i) + 4 * dpr, bw = colW - 8 * dpr;
+    for (const [t0, t1] of src.bars[i]) if (t1 >= now - win && t0 <= now) x.fillRect(bx, Y(t1), bw, Math.max(dpr, Y(t0) - Y(t1)));
+  }
+  if (src.mode !== 0) {                                  /* counting events */
+    x.textAlign = "left";
+    for (const e of src.ev) {
+      if (e.last < now - win) continue;
+      const ex = colX(e.sensor) + colW * 0.3, ew = colW * 0.4, y0 = Y(e.last), y1 = Math.max(y0 + 3 * dpr, Y(e.start));
+      x.fillStyle = strong; x.fillRect(ex, y0, ew, y1 - y0);
+      if (e.group && (e.first || y1 - y0 > 24 * dpr)) { x.fillStyle = C.text; x.fillText("Tier " + e.group, colX(e.sensor) + 4 * dpr, y1 + 8 * dpr); }
+      hits.push({ x0: (ex - 4 * dpr) / dpr, x1: (ex + ew + 4 * dpr) / dpr, y0: y0 / dpr, y1: (y1 + 14 * dpr) / dpr, html: () => eventTip(e, src.rel) });
+    }
+  }
+  for (const e of src.log) {                             /* photos, rejected detections, new ground */
+    if (e.t < now - win || e.t > now + 1000) continue;
+    const py = Y(e.t);
+    if (e.kind === "photo" || e.kind === "series") {
+      x.strokeStyle = C.text3; x.lineWidth = dpr; x.setLineDash([2 * dpr, 3 * dpr]);
+      x.beginPath(); x.moveTo(camX + 7 * dpr, py); x.lineTo(colX(e.sensor) + colW / 2, py); x.stroke(); x.setLineDash([]);
+      x.beginPath(); x.arc(camX, py, 6 * dpr, 0, 2 * Math.PI);
+      if (e.kind === "photo") { x.fillStyle = C.text; x.fill(); }
+      else { x.fillStyle = C.surface; x.fill(); x.strokeStyle = C.text; x.lineWidth = 2 * dpr; x.stroke(); }
+      hits.push({ x0: axisW / dpr, x1: (axisW + camW) / dpr, y0: py / dpr - 9, y1: py / dpr + 9, html: () => logTip(e, src.rel) });
+    } else if (e.kind === "reject") {
+      const rx = colX(e.sensor) + colW / 2, r = 5 * dpr;
+      x.strokeStyle = C.text; x.lineWidth = 2 * dpr;
+      x.beginPath(); x.moveTo(rx - r, py - r); x.lineTo(rx + r, py + r); x.moveTo(rx + r, py - r); x.lineTo(rx - r, py + r); x.stroke();
+      hits.push({ x0: rx / dpr - 10, x1: rx / dpr + 10, y0: py / dpr - 9, y1: py / dpr + 9, html: () => logTip(e, src.rel) });
+    } else if (e.kind === "cal" || e.kind === "rebase") {
+      const l0 = e.kind === "cal" ? sx0 : colX(e.sensor), l1 = e.kind === "cal" ? sx1 : colX(e.sensor + 1);
+      x.strokeStyle = C.text; x.lineWidth = 1.5 * dpr; x.setLineDash([5 * dpr, 3 * dpr]);
+      x.beginPath(); x.moveTo(l0 + 2 * dpr, py); x.lineTo(l1 - 2 * dpr, py); x.stroke(); x.setLineDash([]);
+      hits.push({ x0: l0 / dpr, x1: l1 / dpr, y0: py / dpr - 6, y1: py / dpr + 6, html: () => logTip(e, src.rel) });
+    }
+  }
+  x.restore();
+  return hits;
+}
+function eventTip(e, rel) {
+  return tipHead(`Ereignis Sensor ${e.sensor + 1}${e.active ? " (läuft)" : ""}`) + tipRow("Beginn", rel(e.start)) +
+    tipRow("Dauer", fmt(e.last - e.start, 0) + " ms") + tipRow("kürzester Abstand", e.minD + " mm") +
+    tipRow("höchster Punkt", e.maxH ? Math.round(e.maxH) + " mm" : "–") +
+    (e.group ? tipRow("Tier", e.group + (e.first ? " (neu)" : " (wie Nachbar)")) : "") + (e.stale ? tipRow("unbewegt", "wird Hintergrund") : "");
+}
+/* text of one entry of the protocol: [what, details] (simulation and device) */
+function logText(e) {
+  if (e.kind === "photo") return ["Foto", `${e.d} mm` + (e.thr ? ` (Schwelle ${e.thr})` : "") +
+    (e.shut != null ? `, Verschluss nach ${e.shut} ms` : `, bestätigt nach ${e.conf} ms`)];
+  if (e.kind === "series") return ["Serienfoto " + e.k, `${e.d} mm`];
+  if (e.kind === "full") return ["Serie voll", `${e.n} Fotos, Pause bis der Bereich frei ist`];
+  if (e.kind === "clear") return ["Serie beendet", `Bereich frei, ${e.n} Foto${e.n === 1 ? "" : "s"}`];
+  if (e.kind === "reject") {
+    if (e.why == null) return ["Verworfen", `${e.d} mm, Bestätigung ${e.st ? "ungültig" : e.d2 + " mm"}`];
+    return ["Verworfen", `${e.d} mm: ${REJ_TXT[e.why] || e.why}` + (e.why === "confirm" ? (e.d2 ? ` (${e.d2} mm)` : " (keine Messung)") : "")];
+  }
+  if (e.kind === "cal") return ["Boden neu gemessen", "Schwellen " + S.map((s, i) => (s.base && s.base.thr ? `${i + 1}: ${s.base.thr}` : null)).filter(Boolean).join(" · ") + " mm"];
+  if (e.kind === "rebase") return ["Neuer Boden", "Unbewegtes gilt jetzt als Boden" + (e.thr ? `, Schwelle ${e.thr} mm` : "")];
+  const t = e.tr;
+  return ["Ereignis", `${fmt(t.last - t.start, 0)} ms, ${t.maxH ? Math.round(t.maxH) + " mm hoch, " : ""}Tier ${t.group}${t.first ? " (neu)" : " (wie Nachbar)"}${t.stale ? ", unbewegt" : ""}`];
+}
+function logTip(e, rel) {
+  const s = e.sensor != null ? ` (Sensor ${e.sensor + 1})` : "";
+  if (e.kind === "photo") return tipHead("Foto" + s) + tipRow("Zeit", rel(e.t)) + tipRow("Abstand", e.d + " mm") + (e.thr ? tipRow("Schwelle", e.thr + " mm") : "") +
+    (e.shut != null ? tipRow("Verschluss nach", e.shut + " ms") : "") + tipRow("bestätigt nach", e.conf + " ms");
+  if (e.kind === "series") return tipHead(`Serienfoto ${e.k}` + s) + tipRow("Zeit", rel(e.t)) + tipRow("Abstand", e.d + " mm");
+  if (e.kind === "cal" || e.kind === "rebase") { const [w, d] = logText(e); return tipHead(w + (e.kind === "rebase" ? s : "")) + tipRow("Zeit", rel(e.t)) + `<div>${d}</div>`; }
+  if (e.why != null) return tipHead("Verworfen" + s) + tipRow("Zeit", rel(e.t)) + tipRow("erste Messung", e.d + " mm") +
+    (e.thr ? tipRow("Schwelle", e.thr + " mm") : "") + tipRow("Grund", REJ_TXT[e.why] || e.why) + (e.why === "confirm" && e.d2 ? tipRow("Bestätigung", e.d2 + " mm") : "");
+  return tipHead("Verworfen" + s) + tipRow("Zeit", rel(e.t)) + tipRow("erste Messung", e.d + " mm") +
+    tipRow("Bestätigung", e.st ? "ungültig (" + e.st + ")" : e.d2 + " mm, nicht unter der Schwelle");
+}
+function tlLegend(watch) {
+  return `<span><span class="swatch" style="background:${rampColor(0.22)}"></span> ${watch ? "vom Gerät gemessen, unter der Schwelle" : "unter der Schwelle (jede Messung)"}</span>` +
+    `<span><span class="swatch" style="background:${rampColor(0.85)}"></span> Ereignis (Zählung)</span>` +
+    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5.5" fill="var(--text)"/></svg> Foto</span>` +
+    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5" fill="var(--surface)" stroke="var(--text)" stroke-width="2"/></svg> Serienfoto</span>` +
+    `<span><svg width="14" height="14"><path d="M3 3 L11 11 M11 3 L3 11" stroke="var(--text)" stroke-width="2"/></svg> verworfen</span>` +
+    (watch ? `<span><svg width="20" height="14"><line x1="1" y1="7" x2="19" y2="7" stroke="var(--text)" stroke-width="1.5" stroke-dasharray="5 3"/></svg> Boden neu gemessen</span>` +
+      `<span><span class="swatch" style="background:var(--grid);outline:1px solid var(--border)"></span> nicht beobachtet</span>` : "");
+}
+function tipAt(cv, hits) {
+  const rect = cv.getBoundingClientRect(), px = hover.x - rect.left, py = hover.y - rect.top;
+  const h = hits.slice().reverse().find((q) => px >= q.x0 && px <= q.x1 && py >= q.y0 && py <= q.y1);
+  if (h) ui.tip(h.html(), hover.x, hover.y); else ui.hideTip();
+}
+function logRows(list, timeOf) {
+  const rows = [];
+  for (const e of list.slice(-80).sort((p, q) => q.t - p.t).slice(0, 40)) {
+    const [what, det] = logText(e);
+    rows.push(`<tr><td class="l">${timeOf(e.t)}</td><td class="l">${what}</td><td>${e.sensor != null ? e.sensor + 1 : ""}</td><td class="l">${det}</td></tr>`);
+  }
+  return rows.join("") || '<tr><td class="l muted" colspan="4">noch nichts</td></tr>';
+}
+
+/* ---------------------------------------------------------------- view: simulation */
+const sc = $("sc");
 let simHits = [];
 bindHover(sc, "sim", 0);
-const relT = (t) => "vor " + fmt(Math.max(0, viewNow() - t) / 1000, 1) + " s";
-function drawSim(C) {
-  if (!sizeCanvas(sc)) return;
-  const P = sim.P, dpr = devicePixelRatio || 1, W = sc.width, H = sc.height, L = SIM_L * dpr, vn = viewNow();
-  const X = (t) => L + (t - (vn - SIM_WIN)) / SIM_WIN * (W - L);
-  const camH = 32 * dpr, laneH = (H - camH - 8 * dpr) / N, laneY = (i) => camH + 8 * dpr + i * laneH;
-  scx.clearRect(0, 0, W, H);
-  scx.font = `${12 * dpr}px ${C.font}`; scx.textBaseline = "middle"; scx.textAlign = "left";
-  simHits = [];
-  scx.fillStyle = C.text3; scx.fillText("Kamera", 0, camH / 2);
-  scx.strokeStyle = C.grid; scx.lineWidth = dpr;
+function simBars() {
+  const vn = viewNow(), out = [];
   for (let i = 0; i < N; i++) {
-    scx.fillStyle = C.text3; scx.fillText("Sensor " + (i + 1), 0, laneY(i) + laneH / 2);
-    scx.beginPath(); scx.moveTo(L, laneY(i)); scx.lineTo(W, laneY(i)); scx.stroke();
-  }
-  for (let k = 1; k < 3; k++) { const gx = X(vn - k * 10000); scx.beginPath(); scx.moveTo(gx, 0); scx.lineTo(gx, H); scx.stroke(); }
-  scx.save(); scx.beginPath(); scx.rect(L, 0, W - L, H); scx.clip();
-  const light = rampColor(0.22), strong = rampColor(0.85);
-  scx.fillStyle = light;                                 /* every sample below the threshold */
-  for (let i = 0; i < N; i++) {
-    const a = S[i].samples, y = laneY(i) + 4 * dpr, h = laneH - 8 * dpr;
+    const r = [];
     let run = null, prev = null;
-    for (const s of a) {
+    for (const s of S[i].samples) {
       if (s.t < vn - SIM_WIN - 1000) continue;
       const det = isDet(i, s);
       if (det && run == null) run = s.t;
-      if (!det && run != null) { scx.fillRect(X(run), y, Math.max(dpr, X(s.t) - X(run)), h); run = null; }
+      if (!det && run != null) { r.push([run, s.t]); run = null; }
       prev = s.t;
     }
-    if (run != null) scx.fillRect(X(run), y, Math.max(dpr, X(prev) - X(run)), h);
+    if (run != null) r.push([run, prev]);
+    out.push(r);
   }
-  if (P.mode !== 0) {                                    /* counting events */
-    for (const e of sim.ev) {
-      if (e.last < vn - SIM_WIN) continue;
-      const y = laneY(e.sensor) + laneH * 0.32, h = laneH * 0.36, x0 = X(e.start), x1 = Math.max(x0 + 3 * dpr, X(e.last));
-      scx.fillStyle = strong; scx.fillRect(x0, y, x1 - x0, h);
-      if (e.first || x1 - x0 > 40 * dpr) { scx.fillStyle = C.text; scx.fillText("Tier " + e.group, x0 + 2 * dpr, y - 7 * dpr); }
-      simHits.push({ x0: x0 / dpr, x1: x1 / dpr, y0: (y - 14 * dpr) / dpr, y1: (y + h) / dpr, html: () => eventTip(e) });
-    }
-  }
-  for (const e of sim.log) {                             /* photos and rejected detections */
-    if (e.t < vn - SIM_WIN) continue;
-    const px = X(e.t);
-    if (e.kind === "photo" || e.kind === "series") {
-      scx.strokeStyle = C.text3; scx.lineWidth = dpr; scx.setLineDash([2 * dpr, 3 * dpr]);
-      scx.beginPath(); scx.moveTo(px, camH / 2 + 7 * dpr); scx.lineTo(px, laneY(e.sensor) + laneH / 2); scx.stroke(); scx.setLineDash([]);
-      scx.beginPath(); scx.arc(px, camH / 2, 6 * dpr, 0, 2 * Math.PI);
-      if (e.kind === "photo") { scx.fillStyle = C.text; scx.fill(); }
-      else { scx.fillStyle = C.surface; scx.fill(); scx.strokeStyle = C.text; scx.lineWidth = 2 * dpr; scx.stroke(); }
-      simHits.push({ x0: px / dpr - 9, x1: px / dpr + 9, y0: 0, y1: camH / dpr, html: () => logTip(e) });
-    } else if (e.kind === "reject") {
-      const y = laneY(e.sensor) + laneH / 2, r = 5 * dpr;
-      scx.strokeStyle = C.text; scx.lineWidth = 2 * dpr;
-      scx.beginPath(); scx.moveTo(px - r, y - r); scx.lineTo(px + r, y + r); scx.moveTo(px + r, y - r); scx.lineTo(px - r, y + r); scx.stroke();
-      simHits.push({ x0: px / dpr - 9, x1: px / dpr + 9, y0: (y - 10 * dpr) / dpr, y1: (y + 10 * dpr) / dpr, html: () => logTip(e) });
-    }
-  }
-  scx.restore();
+  return out;
 }
-function eventTip(e) {
-  return tipHead(`Ereignis Sensor ${e.sensor + 1}${e.active ? " (läuft)" : ""}`) + tipRow("Beginn", relT(e.start)) +
-    tipRow("Dauer", fmt(e.last - e.start, 0) + " ms") + tipRow("kürzester Abstand", e.minD + " mm") +
-    tipRow("höchster Punkt", e.maxH ? Math.round(e.maxH) + " mm" : "–") + tipRow("Tier", e.group + (e.first ? " (neu)" : " (wie Nachbar)"));
-}
-function logTip(e) {
-  if (e.kind === "photo") return tipHead(`Foto (Sensor ${e.sensor + 1})`) + tipRow("Zeit", relT(e.t)) + tipRow("Abstand", e.d + " mm") + tipRow("bestätigt nach", e.conf + " ms");
-  if (e.kind === "series") return tipHead(`Serienfoto ${e.k} (Sensor ${e.sensor + 1})`) + tipRow("Zeit", relT(e.t)) + tipRow("Abstand", e.d + " mm");
-  return tipHead(`Verworfen (Sensor ${e.sensor + 1})`) + tipRow("Zeit", relT(e.t)) + tipRow("erste Messung", e.d + " mm") +
-    tipRow("Bestätigung", e.st ? "ungültig (" + e.st + ")" : e.d2 + " mm, nicht unter der Schwelle");
-}
-function simTipAt() {
-  const rect = sc.getBoundingClientRect(), x = hover.x - rect.left, y = hover.y - rect.top;
-  const h = simHits.slice().reverse().find((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1);
-  if (h) ui.tip(h.html(), hover.x, hover.y); else ui.hideTip();
+function drawSim(C) {
+  simHits = drawTimeline(sc, { now: viewNow(), win: SIM_WIN, mode: sim.P.mode, bars: simBars(), ev: sim.ev, log: sim.log, gaps: [], rel: (t) => relT(t) }, C);
 }
 let simTextAt = -1e9;
 function drawSimText(now) {
   if (now - simTextAt < 250) return;
   simTextAt = now;
+  if (typeof renderSimInfo === "function") renderSimInfo();
   const P = sim.P, n = sim.n, running = sim.tr.filter(Boolean).length;
   $("k-photo").textContent = n.photo;
   $("k-photo-s").textContent = P.mode === 1 ? "Modus Zählen: keine Fotos" : `davon ${n.series} als Serie (alle ${fmt(P.serInt / 1000, 1)} s, höchstens ${P.serMax})`;
@@ -992,43 +1259,87 @@ function drawSimText(now) {
   $("k-events").textContent = n.events + running;
   $("k-events-s").textContent = P.mode === 0 ? "Modus Foto: keine Zählung" : `endet ${fmt(P.gap / 1000, 1)} s nach der letzten Messung unter der Schwelle` + (running ? ` · ${running} läuft` : "");
   $("k-animals").textContent = n.animals;
-  const since = sim.since != null ? " · seit " + fmt(Math.max(0, viewNow() - sim.since) / 1000, 0) + " s" : "";
-  $("siminfo").textContent = `Modus ${MODE_TXT[P.mode]}, Bestätigung ${P.confirm ? P.confirm + " Messung" + (P.confirm > 1 ? "en" : "") : "keine"}` +
-    (shift() ? `, Schwelle ${shift() > 0 ? shift() + " mm höher" : -shift() + " mm tiefer"}` : "") +
-    (dev.known ? "" : " · Einstellungen des Geräts unbekannt (ältere Firmware), Standardwerte") + since;
-  const rows = [];
-  for (const e of sim.log.slice(-60).sort((p, q) => q.t - p.t).slice(0, 40)) {
-    let what, det;
-    if (e.kind === "photo") { what = "Foto"; det = `${e.d} mm, bestätigt nach ${e.conf} ms`; }
-    else if (e.kind === "series") { what = "Serienfoto " + e.k; det = `${e.d} mm`; }
-    else if (e.kind === "full") { what = "Serie voll"; det = `${e.n} Fotos, Pause bis der Bereich frei ist`; }
-    else if (e.kind === "clear") { what = "Serie beendet"; det = `Bereich frei, ${e.n} Foto${e.n > 1 ? "s" : ""}`; }
-    else if (e.kind === "reject") { what = "Verworfen"; det = `${e.d} mm, Bestätigung ${e.st ? "ungültig" : e.d2 + " mm"}`; }
-    else { const t = e.tr; what = "Ereignis"; det = `${fmt(t.last - t.start, 0)} ms, ${t.maxH ? Math.round(t.maxH) + " mm hoch, " : ""}Tier ${t.group}${t.first ? " (neu)" : " (wie Nachbar)"}`; }
-    rows.push(`<tr><td class="l">${relT(e.t)}</td><td class="l">${what}</td><td>${e.sensor != null ? e.sensor + 1 : ""}</td><td class="l">${det}</td></tr>`);
-  }
-  $("simlog").innerHTML = rows.join("") || '<tr><td class="l muted" colspan="4">noch nichts</td></tr>';
+  const since = sim.since != null ? "seit " + fmt(Math.max(0, viewNow() - sim.since) / 1000, 0) + " s" : "";
+  $("siminfo").textContent = [MODE_TXT[P.mode], since,
+    shift() ? `Schwelle hier ${shift() > 0 ? shift() + " mm höher" : -shift() + " mm tiefer"}` : "",
+    dev.known ? "" : "Geräte-Einstellungen unbekannt, Standardwerte"].filter(Boolean).join(" · ");
+  $("simlog").innerHTML = logRows(sim.log, (t) => relT(t));
 }
 let simLegendKey = "";
 function drawSimLegend() {
   const key = String(darkMq.matches);
   if (key === simLegendKey) return;
   simLegendKey = key;
-  $("simlegend").innerHTML =
-    `<span><span class="swatch" style="background:${rampColor(0.22)}"></span> unter der Schwelle (jede Messung)</span>` +
-    `<span><span class="swatch" style="background:${rampColor(0.85)}"></span> Ereignis (Zählung)</span>` +
-    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5.5" fill="var(--text)"/></svg> Foto</span>` +
-    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="5" fill="var(--surface)" stroke="var(--text)" stroke-width="2"/></svg> Serienfoto</span>` +
-    `<span><svg width="14" height="14"><path d="M3 3 L11 11 M11 3 L3 11" stroke="var(--text)" stroke-width="2"/></svg> verworfen</span>`;
+  $("simlegend").innerHTML = tlLegend(false);
+  $("wlegend").innerHTML = tlLegend(true);
 }
 $("sim-reset").onclick = () => { simReset(); toast("Zähler neu gestartet. Gezählt wird ab jetzt.", "success"); };
+
+/* ---------------------------------------------------------------- view: the device at work */
+const wc = $("wc");
+let wHits = [];
+bindHover(wc, "watch", 0);
+const wWin = () => +set.wwin || 30000;
+function watchBars(now, win) {
+  const im = (cfg && cfg.im) || 100, out = [];
+  for (let i = 0; i < N; i++) {
+    const r = [];
+    for (const s of W.samples[i]) {
+      if (!s.det || s.t < now - win - im) continue;
+      const end = s.t + im, last = r[r.length - 1];
+      if (last && s.t <= last[1] + 2) last[1] = Math.max(last[1], end); else r.push([s.t, end]);
+    }
+    out.push(r);
+  }
+  return out;
+}
+const wOpen = (now) => W.open.filter((o) => o && now - o.last <= dev.gap + 1500);
+const wTime = (t) => wWall(t).toLocaleTimeString("de-DE");
+function drawWatch(C) {
+  const now = wNow(), win = wWin();
+  wHits = drawTimeline(wc, { now, win, mode: dev.mode, bars: watchBars(now, win), ev: W.ev.concat(wOpen(now)), log: W.log, gaps: W.gaps,
+    rel: (t) => relT(t, now) + " · " + wTime(t) }, C);
+}
+let wTextAt = -1e9;
+function drawWatchText(now) {
+  if (now - wTextAt < 250) return;
+  wTextAt = now;
+  const has = !!port || W.since != null;
+  $("ev-empty").hidden = has;
+  $("ev-main").hidden = !has;
+  if (!has) return;
+  if (typeof renderSimInfo === "function") renderSimInfo();
+  const n = W.n, running = wOpen(wNow()).length;
+  $("w-photo").textContent = n.photo;
+  $("w-photo-s").textContent = dev.mode === 1 ? "Modus Zählen: keine Fotos" : `davon ${n.series} als Serie (alle ${fmt(dev.serInt / 1000, 1)} s, höchstens ${dev.serMax})`;
+  $("w-reject").textContent = n.reject;
+  const why = {};
+  for (const e of W.log) if (e.kind === "reject") why[e.why] = (why[e.why] || 0) + 1;
+  $("w-reject-s").textContent = Object.keys(why).length ? Object.entries(why).map(([k, v]) => `${v} × ${REJ_TXT[k] || k}`).join(", ") : "Erkennung bestätigte sich nicht";
+  $("w-events").textContent = n.events + running;
+  $("w-events-s").textContent = dev.mode === 0 ? "Modus Foto: keine Zählung" : running ? `${running} läuft gerade` : `endet ${fmt(dev.gap / 1000, 1)} s nach der letzten Messung unter der Schwelle`;
+  $("w-animals").textContent = n.animals;
+  $("w-animals-s").textContent = W.total ? `im Gerät gespeichert: ${W.total.animals} Tiere, ${W.total.events} Ereignisse` : "gleichzeitige Nachbarsensoren = ein Tier";
+  const since = W.since != null ? "beobachtet seit " + wWall(W.since).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) : "";
+  $("winfo").textContent = [mode === "watch" ? "Gerät " + (STATE_TXT[W.state] || W.state || "…") : port ? "Beobachtung pausiert" : "getrennt",
+    MODE_TXT[dev.mode], since].filter(Boolean).join(" · ");
+  $("wlog").innerHTML = logRows(W.log, wTime);
+  for (const b of document.querySelectorAll("[data-wwin]")) b.setAttribute("aria-pressed", String(+b.dataset.wwin === wWin()));
+}
+for (const b of document.querySelectorAll("[data-wwin]")) b.addEventListener("click", () => { set.wwin = b.dataset.wwin; saveSettings(); wTextAt = -1e9; });
+$("w-reset").onclick = () => { watchClearCounts(); toast("Zähler und Protokoll geleert. Die Zählung im Gerät bleibt.", "success"); };
+$("ev-connect").onclick = () => $("connect").click();
+$("ev-sim").onclick = () => showView("sim");
 
 /* ================================================================ views, hover, keys, reset */
 const VIEWS = {
   live: ["Live", "Was die vier Sensoren gerade sehen"],
   noise: ["Höhe & Rauschen", "Wie hoch etwas über dem Boden ist und wie stark die Messwerte schwanken"],
-  sim: ["Auslösung (Simulation)", "Was das Gerät mit diesen Messwerten getan hätte, nach denselben Regeln wie die Firmware"],
+  sim: ["Simulation", "Was das Gerät mit diesen Messwerten täte – Einstellungen ändern und sofort sehen, wann es auslösen würde"],
+  events: ["Auslösungen", "Was das Gerät wirklich tut: Fotos, verworfene Erkennungen und gezählte Tiere, so wie sie passieren"],
+  device: ["Einstellungen", "Zustand, Aktionen und alle Einstellungen des Geräts"],
 };
+const VIEW_KEYS = ["live", "noise", "sim", "events", "device"];
 function showView(name) {
   if (!VIEWS[name]) name = "live";
   set.view = name; saveSettings();
@@ -1036,10 +1347,11 @@ function showView(name) {
     if (b.dataset.view === name) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   }
   for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== "view-" + name;
-  for (const f of document.querySelectorAll("[data-for]")) f.hidden = f.dataset.for !== name;
+  for (const f of document.querySelectorAll("[data-for]")) f.hidden = !f.dataset.for.split(" ").includes(name);
   $("view-title").textContent = VIEWS[name][0];
   $("view-desc").textContent = VIEWS[name][1];
   hideHover();
+  syncStream();                                          /* live views: "live", device views: "watch" */
 }
 for (const b of document.querySelectorAll(".nav button")) b.onclick = () => showView(b.dataset.view);
 
@@ -1053,7 +1365,7 @@ function hideHover() { hover = null; ui.hideTip(); }
 addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
   if (e.key === " " && !$("pause").disabled) { e.preventDefault(); $("pause").click(); }
-  else if (e.key === "1" || e.key === "2" || e.key === "3") showView(["live", "noise", "sim"][+e.key - 1]);
+  else if (e.key >= "1" && e.key <= "5") showView(VIEW_KEYS[+e.key - 1]);
 });
 
 ui.confirmButton($("reset"), "Wirklich alles löschen?", () => {
@@ -1085,11 +1397,13 @@ function frame(now) {
   }
   if (set.view === "live") { drawTop(cur); drawSide(cur); drawWf(C); drawLegend(); drawTable(cur, now); }
   else if (set.view === "noise") drawHeights(now, C);
-  else { drawSim(C); drawSimText(now); drawSimLegend(); }
+  else if (set.view === "sim") { drawSim(C); drawSimText(now); drawSimLegend(); }
+  else if (set.view === "events") { drawWatch(C); drawWatchText(now); drawSimLegend(); }
   if (hover) {
     if (hover.kind === "sensor") sensorTip(cur);
     else if (hover.kind === "curve") curveTip();
-    else if (hover.kind === "sim") simTipAt();
+    else if (hover.kind === "sim") tipAt(sc, simHits);
+    else if (hover.kind === "watch") tipAt(wc, wHits);
   }
   requestAnimationFrame(frame);
 }
@@ -1097,9 +1411,12 @@ darkMq.addEventListener("change", () => { legendKey = ""; simLegendKey = ""; });
 
 resetData();
 syncSettings();
-const qs = new URLSearchParams(location.search);
-showView(qs.get("tab") || qs.get("view") || set.view);
-if (qs.has("demo")) startDemo();                         /* reptrap-live.html?demo */
-else if (restoreSession()) toast("Die letzte Aufnahme vom " + dateTxt(savedAt) + " wurde geladen.", "info");
-else setState("off", "nicht verbunden", "Gerät per USB anschließen und verbinden.");
-requestAnimationFrame(frame);
+/* start once device.js is loaded too (it adds the device view and uses this file's state) */
+addEventListener("DOMContentLoaded", () => {
+  const qs = new URLSearchParams(location.search);
+  showView(qs.get("tab") || qs.get("view") || set.view);
+  if (qs.has("demo")) startDemo();                       /* reptrap-live.html?demo */
+  else if (restoreSession()) toast("Die letzte Aufnahme vom " + dateTxt(savedAt) + " wurde geladen.", "info");
+  else setState("off", "nicht verbunden", "Gerät per USB anschließen und verbinden.");
+  requestAnimationFrame(frame);
+});

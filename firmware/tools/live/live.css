@@ -1,4 +1,11 @@
-/* RepTrap Live: layout of the three views (the design system is in ../shared/ui.css) */
+/* RepTrap Live: layout of the views (the design system is in ../shared/ui.css) */
+
+/* navigation in two groups; the pill in the top bar says what the device does */
+.nav-group { display: flex; align-items: baseline; gap: 6px; }
+.nav-group span { font-size: 11px; font-weight: 400; letter-spacing: 0; text-transform: none; }
+.nav + .nav-group { margin-top: var(--s1); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.ok { background: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success); }
 
 .view { display: flex; flex-direction: column; }
 
@@ -33,8 +40,55 @@
 .htime .axis-time { padding-left: 56px; }
 .axis-hist { color: var(--text-3); font-size: 12px; margin-top: 4px; }
 
-#view-sim th, #view-sim td { padding: 6px 8px; }
-#simlog td:last-child { white-space: normal; }
-/* simulation: tiles on top, timeline and log next to each other */
-.grid-sim { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 460px; grid-template-rows: auto minmax(280px, 1fr); gap: var(--s2); }
-@media (max-width: 1200px) { .grid-sim { grid-template-columns: 1fr; grid-template-rows: auto minmax(280px, 1fr) 320px; } }
+.span-all { grid-column: 1 / -1; }
+
+#view-sim th, #view-sim td, #view-events th, #view-events td { padding: 6px 8px; }
+#simlog td:last-child, #wlog td:last-child { white-space: normal; }
+/* simulation: tiles on top, then the upright timeline, the trigger settings and the log */
+.grid-sim { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 1fr) 312px minmax(360px, 1.1fr);
+  grid-template-rows: auto minmax(0, 1fr); gap: var(--s2); }
+@media (max-width: 1200px) {
+  .grid-sim { grid-template-columns: minmax(0, 1fr) 312px; grid-template-rows: auto minmax(480px, 1fr) 320px; }
+  .grid-sim > :last-child { grid-column: 1 / -1; }
+}
+
+/* settings forms: label left, value right; the help line below explains the field under the pointer */
+.pform { display: flex; flex-direction: column; min-height: 0; overflow: auto; }
+.pform.grouped { display: block; column-width: 250px; column-gap: var(--s3); flex: 1; }
+.pgroup { break-inside: avoid; margin-bottom: 12px; }
+.pgroup h3 { margin: 0 0 2px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); line-height: 20px; }
+.pf { display: grid; grid-template-columns: minmax(0, 1fr) 116px; gap: 0 var(--s1); align-items: center; padding: 3px 0; }
+.pf label { font-size: 13px; color: var(--text); line-height: 16px; cursor: default; }
+.pf .pl { display: inline-flex; align-items: center; gap: 6px; }
+.pf .ph { display: none; }
+.pf .control { height: 28px; padding: 0 6px; }
+.pf .unit .control { text-align: right; padding-right: 46px; font-variant-numeric: tabular-nums; }
+.pf .unit::after { line-height: 28px; width: 40px; text-align: left; right: 0; }
+.pf .err { grid-column: 1 / -1; font-size: 12px; color: var(--danger); line-height: 16px; }
+.pf.dirty .control { border-color: var(--accent); background: var(--accent-soft); }
+.pf.invalid .control { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.pf .control:disabled { opacity: 0.55; }
+.chg { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.pf.wide { grid-template-columns: minmax(0, 1fr) 176px; }
+.phelp { min-height: 32px; margin-top: var(--s1); padding-top: var(--s1); border-top: 1px solid var(--border); font-size: 12px; line-height: 16px; color: var(--text-3); }
+.phelp b { color: var(--text-2); font-weight: 600; }
+.applybar { display: flex; align-items: center; gap: var(--s1); margin-top: var(--s1); padding: 6px 6px 6px 12px; border-radius: var(--r);
+  background: var(--accent-soft); font-size: 12px; font-weight: 500; color: var(--text); }
+.applybar .spacer { flex: 1; }
+
+/* device view */
+.dev-empty { flex: 1; display: grid; place-items: center; text-align: center; padding: var(--s4); border: 2px dashed var(--border-strong);
+  border-radius: var(--r-lg); background: var(--surface); color: var(--text-2); }
+.dev-empty h2 { margin: 0 0 var(--s1); font-size: 18px; font-weight: 600; color: var(--text); }
+.dev-empty p { margin: 0 auto var(--s2); max-width: 60ch; }
+.dev-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 280px; grid-template-rows: auto minmax(0, 1fr); gap: var(--s2); }
+.dev-settings { grid-column: 1 / -1; }
+.dev-status { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--s3); align-items: start; }
+.dev-status dl { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 2px var(--s1); margin: 0; font-size: 13px; line-height: 20px; }
+.dev-status dt { color: var(--text-3); }
+.dev-status dd { margin: 0; font-variant-numeric: tabular-nums; }
+.dev-status th, .dev-status td { padding: 4px 8px; }
+.warn-t { color: var(--danger); font-weight: 600; }
+.dev-actions { display: flex; flex-direction: column; gap: var(--s1); }
+.banner.dev-local { margin: 0 0 var(--s1); }
+@media (max-width: 1100px) { .dev-status { grid-template-columns: 1fr; } }

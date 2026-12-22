@@ -285,16 +285,29 @@ height difference, and devices standing side by side (sensor 4 of one next to se
 next; their clocks agree to about a second, hence the extra tolerance). The section shows both
 counts for comparison.
 
-### Live view of the sensors
+### Live view and device settings
 
 [`tools/live/reptrap-live.html`](tools/live/reptrap-live.html) is a separate page that shows the
-four sensors live over USB. Open it in **Chrome or Edge** (Web Serial; Firefox and Safari can't),
+four sensors live over USB, shows what the device does and operates it. Open it in **Chrome or Edge** (Web Serial; Firefox and Safari can't),
 click "Gerät verbinden" and choose the RepTrap port. Close `reptrap`, `idf.py monitor` or any other
 terminal on that port first. "Demo" (or `reptrap-live.html?demo`) shows simulated values without
-a device. Left: connection, views (keys 1–3, `?tab=noise` / `?tab=sim` opens one directly) and the
-options of the current view; Space pauses.
+a device. Left: connection, views (keys 1–5, `?tab=noise` / `?tab=sim` / `?tab=events` /
+`?tab=device` opens one directly) and the display options of the current view; Space pauses.
 
-Valid for all views: "Glättung" (mean of the last valid samples, default 5) and
+The views come in two groups, and the stream follows the view:
+
+| Group | Views | Device | Console command |
+|---|---|---|---|
+| **Live-Messung** | Live, Höhe & Rauschen, Simulation | sends every sample, **does not detect** and takes no photos | `live` |
+| **Gerät** | Auslösungen, Einstellungen | **works as in the field** (detects, takes photos, counts) and reports every decision | `watch` |
+
+Switching between the groups stops one command and starts the other (about half a second). The
+pill at the top right always says which it is: "Live-Messung · Gerät löst nicht aus" or "Gerät
+arbeitet normal". The device also returns to normal when the page is paused or closed (3 s without
+keepalive) and after 10 minutes of `live`. If the browser slows the page down in the background,
+the stream ends and starts again when the page is visible.
+
+Valid for the live views: "Glättung" (mean of the last valid samples, default 5) and
 "Auslöseschwelle", which moves the trigger threshold 2–10 mm up or down **on the page only**, to
 try out a different margin before changing the device. The page remembers all options and the
 last 60 s of samples in the browser: after closing or unplugging, the last recording is shown
@@ -329,18 +342,52 @@ again. "Alles zurücksetzen" (click twice) removes both.
   samples, and how much room is left between the noise and the threshold. 4 or more samples in a
   row above the threshold count as an object and are left out of these numbers.
 
-**Auslösung (Simulation)** — computes from the live samples what the device would have done,
-with the same rules as the firmware (confirmation, series with presence check, counting events per
-sensor, neighbours merged into one animal). Mode and confirmation come from the device (`@C`
-line) and can be changed on the page; the "Auslöseschwelle" option applies too. A change is computed
-again over the last 60 s. Shows photos, series photos, rejected detections (confirmation failed),
-counting events and animals in a 30 s timeline and a log. Not simulated: stale objects /
-re-baseline after minutes, and the shorter confirmation interval the device uses with slow
-profiles (the live stream always runs at the profile interval).
+**Simulation** — computes from the live samples what the device would do, with the same
+rules as the firmware (confirmation, series with presence check, counting events per sensor,
+neighbours merged into one animal). The timeline stands upright like the device: camera, then
+sensors 1–4 side by side, now at the top, the last 30 s downwards; next to it a log. Next to the
+timeline are the settings that decide when it triggers (mode, confirmation, margin below the
+ground, series, counting). "Übernehmen" (or Enter) stores them **in the device**; the stream
+pauses for a moment, and the last 60 s are computed again with the new values, so the effect is
+visible at once. Margin settings make the device measure the ground again (keep the area free).
+Without a device (demo, saved recording) the same fields change the simulation only, with the
+thresholds computed like the firmware does. The "Auslöseschwelle" display option applies too. Not
+simulated: stale objects / re-baseline after minutes, and the shorter confirmation interval the
+device uses with slow profiles (the live stream always runs at the profile interval).
 
-While the view runs, the device does not detect and does not take photos. It returns to normal
-when the view is paused, the page is closed (after 3 s without keepalive), or after 10 minutes.
-The page uses the console command `live`.
+**Auslösungen** — what the device really does, as it happens, in the same layout as the
+simulation, so both can be compared: tiles (photos and series photos, rejected detections with
+their reasons, counting events, animals, and the totals stored in the device), the upright
+timeline (30 s, 2 min or 10 min; samples the device evaluated below the threshold, photos, series
+photos, rejections, events with "Tier n", ground measured again), the trigger settings and a log
+with the time of this computer. Times the page spent in the live views are marked "nicht
+beobachtet". Settings changed here are stored in the device and work at once (`watch` stops for
+the command and starts again). Use it to set up the device in the field or to find the best
+trigger settings beforehand: hand or object under the device, then check photos and rejections.
+
+**Einstellungen** — state (mode, measuring speed, temperature, photos and rejections, latency, counts,
+clock; the state "bereit / Fotoserie läuft / …" as it happens) and the ground, noise, margin and threshold of each sensor; actions: measure the ground
+again, test photo, set the clock to this computer's time; and all settings of the device, grouped,
+with units, range checks and a help line for the field under the pointer (meaning, allowed range,
+default). A dot marks values that differ from the default; "Alle auf Standard" (click twice) resets
+them (`config reset`). Every command stops the stream briefly and starts it again.
+
+The page uses the console commands `live`, `watch`, `config`, `status`, `time`, `calibrate` and `trigger`.
+
+`watch` prints, besides `@I`/`@C`/`@B` as in `live` (t = ms since boot):
+
+```
+@W,t,state                 start (state: ready | calibrating | series | walktest), then @I, @C, @B x4
+@H,t,state,active_mask     every second
+@D,t,sensor,dist,status    a sample the device evaluated (normally only below the threshold)
+@P,t,sensor,dist,thr,shutter_ms,confirm_ms                photo
+@X,t,sensor,dist,thr,reason,d2                            rejected: status | distance | i2c | confirm
+@S,t,sensor,dist,k   @F,t,n   @R,t,n                      series photo k, series full, series over
+@Z,t,sensor + @B                                          unchanged object is the new background
+@N,t_end,sensor,start,dur,min_mm,height_mm,first,stale,group,events,animals   counted event
+@B x4                      after the header: ground measured again
+@E,stopped | no keepalive | timeout
+```
 
 ## Console (USB)
 
@@ -423,7 +470,7 @@ components/
 test/host            unit tests (gcc)
 tools/reptrap        PC command line tool (Python, pyserial)
 tools/viewer         offline viewer for counting exports (page, viewer.css, viewer.js)
-tools/live           live view of the sensors over USB (page, live.css, live.js; Web Serial)
+tools/live           live view, the device at work and its settings over USB (page, live.css, live.js, device.js; Web Serial)
 tools/shared         look and helpers of both pages (ui.css, ui.js)
 ```
 

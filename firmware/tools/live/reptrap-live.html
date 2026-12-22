@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RepTrap Live</title>
-<!-- Live view of the four distance sensors over USB (Web Serial: Chrome or Edge). Talks to the firmware
-     command "live". Runs from the file system, no network access, no libraries.
-     Files: this page (layout), live.css + live.js (this tool), ../shared/ui.css + ui.js (design system, helpers). -->
+<title>RepTrap Live und Gerät</title>
+<!-- Live view of the four distance sensors, the device at work and its settings over USB (Web Serial: Chrome or
+     Edge). Talks to the firmware's console ("live", "watch", "config", "status", ...). Runs from the file system, no network, no libraries.
+     Files: this page (layout), live.css + live.js (views, stream), device.js (commands, settings),
+     ../shared/ui.css + ui.js (design system, helpers). -->
 <link rel="stylesheet" href="../shared/ui.css">
 <link rel="stylesheet" href="live.css">
 </head>
@@ -15,7 +16,7 @@
   <!-- ====================================================== sidebar: connection, views, settings -->
   <aside class="sidebar" aria-label="Steuerung">
     <div class="brand"><div class="logo">RT</div>
-      <div><div class="brand-name">RepTrap Live</div><div class="brand-sub">Sensoren live über USB</div></div></div>
+      <div><div class="brand-name">RepTrap Live</div><div class="brand-sub">Sensoren und Gerät über USB</div></div></div>
 
     <section class="side-section" aria-label="Verbindung">
       <div class="status"><span class="dot" id="dot"></span><span id="state">nicht verbunden</span></div>
@@ -28,19 +29,21 @@
     </section>
 
     <nav class="side-section" aria-label="Ansichten">
-      <h3 class="side-title">Ansicht</h3>
+      <h3 class="side-title nav-group" title="Das Gerät sendet jede Messung und löst dabei nicht aus.">Live-Messung<span>Gerät löst nicht aus</span></h3>
       <div class="nav">
-        <button data-view="live"><span class="nav-row"><span class="t">Live</span><span class="k">1</span></span>
-          <span class="d">Was die Sensoren gerade sehen</span></button>
-        <button data-view="noise"><span class="nav-row"><span class="t">Höhe &amp; Rauschen</span><span class="k">2</span></span>
-          <span class="d">Höhe über Boden und Schwankung</span></button>
-        <button data-view="sim"><span class="nav-row"><span class="t">Auslösung</span><span class="k">3</span></span>
-          <span class="d">Was das Gerät getan hätte</span></button>
+        <button data-view="live"><span class="nav-row"><span class="t">Live</span><span class="k">1</span></span></button>
+        <button data-view="noise"><span class="nav-row"><span class="t">Höhe &amp; Rauschen</span><span class="k">2</span></span></button>
+        <button data-view="sim"><span class="nav-row"><span class="t">Simulation</span><span class="k">3</span></span></button>
+      </div>
+      <h3 class="side-title nav-group" title="Das Gerät erkennt und löst aus wie im Feld; die Seite zeigt, was es tut.">Gerät<span>arbeitet normal</span></h3>
+      <div class="nav">
+        <button data-view="events"><span class="nav-row"><span class="t">Auslösungen</span><span class="k">4</span></span></button>
+        <button data-view="device"><span class="nav-row"><span class="t">Einstellungen</span><span class="k">5</span></span></button>
       </div>
     </nav>
 
-    <section class="side-section" aria-label="Einstellungen">
-      <h3 class="side-title">Einstellungen</h3>
+    <section class="side-section" aria-label="Anzeige" data-for="live noise sim">
+      <h3 class="side-title">Anzeige</h3>
       <div class="field"><label for="s-smooth">Glättung</label>
         <select class="control" id="s-smooth" data-setting="smooth">
           <option value="1">aus (jede Messung)</option><option value="3">Mittel aus 3 Messungen</option>
@@ -50,7 +53,7 @@
           <option value="-4">4 mm tiefer (empfindlicher)</option><option value="-2">2 mm tiefer (empfindlicher)</option>
           <option value="0">wie im Gerät</option><option value="2">2 mm höher</option><option value="4">4 mm höher</option>
           <option value="6">6 mm höher</option><option value="10">10 mm höher</option></select>
-        <div class="hint">nur hier zum Ausprobieren, Gerät bleibt gleich</div></div>
+        <div class="hint">nur auf dieser Seite; im Gerät: Einstellungen</div></div>
 
       <div class="field" data-for="live"><label for="s-max">Größter Abstand</label>
         <select class="control" id="s-max" data-setting="max">
@@ -68,19 +71,11 @@
           <option value="100">100 mm</option><option value="200">200 mm</option><option value="500">500 mm</option><option value="1000">1000 mm</option></select>
         <div class="hint">Gilt für alle vier Sensoren gleich</div></div>
 
-      <div class="field" data-for="sim"><label for="s-mode">Modus</label>
-        <select class="control" id="s-mode" data-setting="mode">
-          <option value="dev">wie im Gerät</option><option value="0">Foto</option><option value="1">Zählen</option><option value="2">Foto und Zählen</option></select></div>
-      <div class="field" data-for="sim"><label for="s-confirm">Bestätigung</label>
-        <select class="control" id="s-confirm" data-setting="confirm">
-          <option value="dev">wie im Gerät</option><option value="0">keine</option><option value="1">1 weitere Messung</option>
-          <option value="2">2 weitere Messungen</option><option value="3">3 weitere Messungen</option></select>
-        <div class="hint">müssen auch unter der Schwelle liegen</div></div>
     </section>
 
     <div class="side-foot">
       <div class="side-note" id="devinfo"></div>
-      <div class="side-note">Solange die Ansicht läuft, erkennt das Gerät nichts. Tasten: Leertaste Pause, 1 2 3 Ansicht.</div>
+      <div class="side-note">Tasten: Leertaste Pause, 1–5 Ansicht.</div>
       <button class="btn btn-ghost btn-danger btn-block" id="reset">Alles zurücksetzen</button>
     </div>
   </aside>
@@ -154,7 +149,7 @@
     <!-- -------------------------------------------- view: trigger simulation -->
     <div class="content view" id="view-sim" hidden>
       <div class="grid-sim">
-        <div class="tiles span2">
+        <div class="tiles span-all">
           <div class="tile"><div class="k">Fotos</div><div class="n" id="k-photo">0</div><div class="s" id="k-photo-s"></div></div>
           <div class="tile"><div class="k">Verworfen</div><div class="n" id="k-reject">0</div><div class="s">Bestätigung lag nicht unter der Schwelle</div></div>
           <div class="tile"><div class="k">Ereignisse (Zählung)</div><div class="n" id="k-events">0</div><div class="s" id="k-events-s"></div></div>
@@ -162,9 +157,15 @@
         </div>
         <section class="card">
           <div class="card-head"><h2>Zeitleiste</h2><span class="sub" id="siminfo"></span></div>
-          <div class="card-body"><canvas class="chart" id="sc" aria-label="Zeitleiste der simulierten Auslösungen und Ereignisse"></canvas></div>
-          <div class="axis-time" style="padding-left:72px"><span>−30 s</span><span>−20 s</span><span>−10 s</span><span>jetzt</span></div>
+          <div class="card-body"><canvas class="chart" id="sc" aria-label="Zeitleiste der Auslösungen und Ereignisse, Sensoren nebeneinander, jetzt oben"></canvas></div>
           <div class="legend" id="simlegend" style="margin-top:8px"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Einstellungen</h2><span class="sub" id="simdev-src"></span></div>
+          <div class="side-note" id="simdev-thr"></div>
+          <div class="pform" id="simdev-form"></div>
+          <div class="applybar" id="simdev-bar" hidden><span data-act="text"></span><span class="spacer"></span>
+            <button class="btn btn-sm btn-ghost" data-act="undo">Verwerfen</button><button class="btn btn-sm btn-primary" data-act="apply">Übernehmen</button></div>
         </section>
         <section class="card">
           <div class="card-head"><h2>Protokoll</h2><span class="sub">neueste zuerst</span><span class="spacer"></span>
@@ -175,6 +176,85 @@
         </section>
       </div>
     </div>
+
+    <!-- -------------------------------------------- view: the device at work (firmware command "watch") -->
+    <div class="content view" id="view-events" hidden>
+      <div class="dev-empty" id="ev-empty">
+        <div><h2>Kein Gerät verbunden</h2>
+          <p>Hier steht, was das echte Gerät tut: jedes Foto, jede verworfene Erkennung und jedes gezählte Tier, so wie es passiert.
+            Das Gerät arbeitet dabei ganz normal. Ohne Gerät zeigt die Simulation, was es mit den Messwerten täte.</p>
+          <div class="row" style="justify-content:center"><button class="btn btn-primary" id="ev-connect">Gerät verbinden</button>
+            <button class="btn" id="ev-sim">Zur Simulation</button></div></div>
+      </div>
+      <div class="grid-sim" id="ev-main" hidden>
+        <div class="tiles span-all">
+          <div class="tile"><div class="k">Fotos</div><div class="n" id="w-photo">0</div><div class="s" id="w-photo-s"></div></div>
+          <div class="tile"><div class="k">Verworfen</div><div class="n" id="w-reject">0</div><div class="s" id="w-reject-s"></div></div>
+          <div class="tile"><div class="k">Ereignisse (Zählung)</div><div class="n" id="w-events">0</div><div class="s" id="w-events-s"></div></div>
+          <div class="tile"><div class="k">Tiere</div><div class="n" id="w-animals">0</div><div class="s" id="w-animals-s"></div></div>
+        </div>
+        <section class="card">
+          <div class="card-head"><h2>Zeitleiste</h2><span class="spacer"></span>
+            <span class="seg" role="group" aria-label="Zeitraum"><button data-wwin="30000">30 s</button><button data-wwin="120000">2 min</button><button data-wwin="600000">10 min</button></span>
+            <span class="sub" id="winfo" style="flex-basis:100%"></span></div>
+          <div class="card-body"><canvas class="chart" id="wc" aria-label="Zeitleiste dessen, was das Gerät tut, Sensoren nebeneinander, jetzt oben"></canvas></div>
+          <div class="legend" id="wlegend" style="margin-top:8px"></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Einstellungen</h2><span class="sub" id="wdev-src"></span></div>
+          <div class="side-note" id="wdev-thr"></div>
+          <div class="pform" id="wdev-form"></div>
+          <div class="applybar" id="wdev-bar" hidden><span data-act="text"></span><span class="spacer"></span>
+            <button class="btn btn-sm btn-ghost" data-act="undo">Verwerfen</button><button class="btn btn-sm btn-primary" data-act="apply">Übernehmen</button></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Protokoll</h2><span class="sub">neueste zuerst, Uhrzeit dieses Rechners</span><span class="spacer"></span>
+            <button class="btn btn-sm" id="w-reset" title="Zähler und Protokoll dieser Seite leeren; die Zählung im Gerät bleibt">Zähler neu starten</button></div>
+          <div class="tablewrap"><table>
+            <thead><tr><th class="l">Zeit</th><th class="l">Was</th><th>Sensor</th><th class="l">Details</th></tr></thead>
+            <tbody id="wlog"></tbody></table></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- -------------------------------------------- view: device settings -->
+    <div class="content view" id="view-device" hidden>
+      <div class="dev-empty" id="dev-empty">
+        <div><h2>Kein Gerät verbunden</h2>
+          <p>Gerät per USB anschließen und verbinden: dann stehen hier der Zustand, Aktionen und alle Einstellungen. Das Gerät arbeitet dabei normal.
+            Mit der Demo lassen sich die Einstellungen für die Auslösung ohne Gerät ausprobieren.</p>
+          <div class="row" style="justify-content:center"><button class="btn btn-primary" id="dev-connect">Gerät verbinden</button>
+            <button class="btn" id="dev-demo">Demo</button></div></div>
+      </div>
+      <div class="dev-grid" id="dev-main" hidden>
+        <section class="card">
+          <div class="card-head"><h2>Zustand</h2><span class="sub" id="dev-asof"></span><span class="spacer"></span>
+            <button class="btn btn-sm" id="dev-refresh">Neu lesen</button></div>
+          <div class="banner dev-local" id="dev-local" hidden><span>ℹ</span><span>Kein Gerät verbunden: Änderungen an der Auslösung wirken nur auf die Simulation.</span></div>
+          <div class="dev-status"><dl id="dev-status"></dl>
+            <div class="tablewrap"><table>
+              <thead><tr><th>Sensor</th><th class="l">Art</th><th title="mittlerer Abstand zum Boden">Boden</th><th>Rauschen</th><th title="Abstand der Schwelle unter dem Boden">Spielraum</th><th>Schwelle</th></tr></thead>
+              <tbody id="dev-sensors"></tbody></table></div></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Aktionen</h2></div>
+          <div class="dev-actions">
+            <button class="btn" id="dev-cal" data-dev-act title="Bereich unter dem Gerät frei lassen">Boden neu messen</button>
+            <button class="btn" id="dev-photo" data-dev-act title="Fokus, dann Verschluss">Testfoto auslösen</button>
+            <button class="btn" id="dev-clock" data-dev-act title="Uhr des Geräts auf die Zeit dieses Rechners stellen">Uhr stellen</button>
+          </div>
+          <div class="side-note" style="margin-top:8px">Jede Aktion unterbricht die Anzeige kurz; danach geht sie weiter.</div>
+        </section>
+        <section class="card dev-settings">
+          <div class="card-head"><h2>Einstellungen</h2>
+            <span class="sub">Wert ändern, Enter oder „Übernehmen“ speichert im Gerät. Punkt = vom Standard abweichend, Esc = rückgängig.</span>
+            <span class="spacer"></span><button class="btn btn-sm btn-ghost btn-danger" id="dev-defaults">Alle auf Standard</button></div>
+          <div class="pform grouped" id="dev-form"></div>
+          <div class="applybar" id="dev-bar" hidden><span data-act="text"></span><span class="spacer"></span>
+            <button class="btn btn-sm btn-ghost" data-act="undo">Verwerfen</button><button class="btn btn-sm btn-primary" data-act="apply">Übernehmen</button></div>
+        </section>
+      </div>
+    </div>
   </main>
 </div>
 <div id="tip" hidden></div>
@@ -182,5 +262,6 @@
 
 <script src="../shared/ui.js"></script>
 <script src="live.js"></script>
+<script src="device.js"></script>
 </body>
 </html>
