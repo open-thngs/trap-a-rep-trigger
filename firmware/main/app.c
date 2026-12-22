@@ -383,9 +383,6 @@ static void show_status(void)
         led_color_t c = (s_st.present_mask & (1u << i)) ? kind_color(s_st.base[i].kind) : LED_RED;
         led_blink(c, 1, 400, 250);
     }
-    vTaskDelay(pdMS_TO_TICKS(500));
-    uint32_t n = triglog_total(LOG_ACCEPTED) + triglog_total(LOG_SERIES);
-    led_blink(LED_BLUE, n > 10 ? 10 : (int)n, 120, 180);
 }
 
 static void print_baselines(void)
@@ -721,7 +718,9 @@ static void start_walktest(int seconds)
     publish_status();
 }
 
-static void setup(bool countdown, bool walktest)
+/* Countdown, background, result per sensor, armed. The walk test is not part of it (it is
+ * started on its own: console or BLE), so the device is ready within seconds. */
+static void setup(bool countdown)
 {
     set_state(APP_STATE_CALIBRATING);
     publish_status();
@@ -735,12 +734,11 @@ static void setup(bool countdown, bool walktest)
     SAY("Calibration:\n");
     print_baselines();
     show_status();
-    if (walktest) {
-        start_walktest((int)s_cfg.walktest_s);
-    } else {
-        set_state(APP_STATE_READY);
-        s_ble_window_end_ms = now_ms() + BLE_WINDOW_MS;
-    }
+    led_blink(LED_GREEN, 2, 150, 150); /* armed */
+    clear_all();
+    set_state(APP_STATE_READY);
+    s_ble_window_end_ms = now_ms() + BLE_WINDOW_MS;
+    publish_status();
     s_next_house_ms = now_ms() + (int64_t)s_cfg.temp_check_min * 60000;
 }
 
@@ -795,13 +793,13 @@ static void on_button(void)
     if (long_press) {
         /* full setup again: also opens the BLE window in field mode */
         if (s_ble_on || (s_vbus_boot && !s_forced_field)) {
-            setup(true, true);
+            setup(true);
         } else {
             restart_with(false, false, true);
         }
-    } else {
-        show_status();
+        return;
     }
+    show_status();
 }
 
 /* ---------------------------------------------------------------- commands */
@@ -946,7 +944,7 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
         publish_status();
         return ESP_OK;
     case APP_CMD_CALIBRATE:
-        setup(c->arg0 != 0, false);
+        setup(c->arg0 != 0);
         return ESP_OK;
     case APP_CMD_WALKTEST:
         if (c->arg0 < 0) { /* stop */
@@ -1309,7 +1307,7 @@ void app_run(void)
         publish_status();
     } else {
         triglog_add(LOG_BOOT, present, (uint8_t)rr, 0, 0, 0);
-        setup(true, true);
+        setup(true);
     }
 
     for (;;) {

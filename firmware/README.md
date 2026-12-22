@@ -50,12 +50,16 @@ Do not hold BOOT during a reset otherwise. GPIO0 is a strapping pin.
 
 | LED | Meaning |
 |---|---|
-| white blinking (`setup_countdown_s`, default 15 s) | hands off, align the device |
+| white blinking (`setup_countdown_s`, default 3 s) | hands off |
 | yellow | measuring the background (one sensor at a time) |
 | 4 blinks, one per sensor | result per sensor, see below |
-| blue blinks | number of photos since start (max 10) |
-| walk test (`walktest_s`, default 60 s) | LED is on while a sensor sees something: 1 red, 2 green, 3 blue, 4 yellow, several white. No photo (configurable) |
 | 2× green | armed |
+
+The device is usually switched on where it will stay, so the setup takes only a few seconds.
+The walk test is not part of it; start it when needed (`walktest`, `reptrap walktest` or BLE
+command `6`). During the walk test (`walktest_s`, default 60 s) the
+LED is on while a sensor sees something: 1 red, 2 green, 3 blue, 4 yellow, several white. No
+photo is taken (`walktest_cam` 1 changes that). At the end 2× green: armed again.
 
 Result colors per sensor:
 
@@ -71,16 +75,18 @@ Result colors per sensor:
 ground the noise is small, so the margin is only a few mm and small animals are detected.
 Far away, the margin grows with the noise.
 
-### BOOT button (field operation)
+### BOOT button
 
-- **short:** status blinks (as above)
+Inside the case, so only reachable when it is open (bench, service):
+
+- **short:** result per sensor (4 blinks, as above)
 - **hold 3 s** (LED turns magenta): full setup again, with countdown and BLE window
 
 ### Modes
 
 - **Field mode** (no USB):
   - light sleep between measurements (wake < 1 ms)
-  - BLE is on during setup and walk test, plus 10 min afterwards while a phone is connected
+  - BLE is on during setup, plus 10 min afterwards while a phone is connected
   - then BLE goes off (short restart; the sensors keep running and the baseline is kept)
 - **Service mode** (USB connected): always awake, console and BLE.
 - Plugging USB in switches to service mode and keeps the calibration.
