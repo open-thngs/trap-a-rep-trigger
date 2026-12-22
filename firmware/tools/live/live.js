@@ -18,7 +18,7 @@ const store = ui.store("reptrap-live");
 const SVGNS = "http://www.w3.org/2000/svg";
 
 /* ================================================================ settings (saved automatically) */
-const DEFAULTS = { view: "live", smooth: "5", shift: "0", max: "auto", range: "0", hmax: "auto", mode: "dev", confirm: "dev" };
+const DEFAULTS = { view: "live", smooth: "5", shift: "0", max: "auto", range: "0", wf: "v", hmax: "auto", mode: "dev", confirm: "dev" };
 let set = { ...DEFAULTS, ...store.get("settings", {}) };
 const settingEls = [...document.querySelectorAll("[data-setting]")];
 function saveSettings() {
@@ -30,6 +30,19 @@ function syncSettings() {
     if (![...e.options].some((o) => o.value === String(set[k]))) set[k] = DEFAULTS[k];
     e.value = set[k];
   }
+  wfLayout();
+}
+/* history across (one row per sensor) or upright (sensors 1-4 side by side, as on the device) */
+function wfLayout() {
+  if (set.wf !== "h" && set.wf !== "v") set.wf = DEFAULTS.wf;
+  const v = set.wf === "v";
+  $("wfh-card").hidden = v;
+  $("wfv-card").hidden = !v;
+  document.querySelector(".grid-live").classList.toggle("vert", v);
+  for (const b of document.querySelectorAll("[data-wf]")) b.setAttribute("aria-pressed", String(b.dataset.wf === set.wf));
+}
+for (const b of document.querySelectorAll("[data-wf]")) {
+  b.addEventListener("click", () => { set.wf = b.dataset.wf; saveSettings(); wfLayout(); });
 }
 for (const e of settingEls) {
   e.addEventListener("change", () => {
@@ -42,6 +55,7 @@ function onSetting(k) {
   if (k === "shift" || k === "mode" || k === "confirm") simReplay();
   if (k === "max") autoMax.reset();
   if (k === "hmax") autoH.reset();
+  if (k === "wf") wfLayout();
   legendKey = "";
 }
 const smoothN = () => +set.smooth;
@@ -602,8 +616,10 @@ function drawTop(cur) {
   const bl = 20 * s;
   setA(scaleBar, { x1: 4, y1: 10, x2: 4 + bl, y2: 10 });
   setA(scaleTxt, { x: 10 + bl, y: 14 }); scaleTxt.textContent = "20 mm";
-  setA(T_hint, { x: W - 4, y: 14, "text-anchor": "end" });
   T_hint.textContent = "wie auf der Platine, " + pitch + " mm Abstand" + (set.max === "auto" ? " · Skala bis " + maxD + " mm (auto)" : "");
+  /* next to the scale bar if there is room, otherwise on its own line below it */
+  const roomy = 10 + bl + 48 + T_hint.getComputedTextLength() < W - 4;
+  setA(T_hint, { x: W - 4, y: roomy ? 14 : 30, "text-anchor": "end" });
 }
 
 let sideTicks = "";
@@ -651,20 +667,25 @@ function drawSide(cur) {
 }
 
 /* history: drawn from the kept samples, so it also works after a pause or for a saved recording */
-const wf = $("wf"), wctx = wf.getContext("2d");
+const wf = $("wf"), wfv = $("wfv");
 function drawWf(C) {
-  if (!sizeCanvas(wf)) return;
-  const W = wf.width, H = wf.height, now = viewNow(), t0 = now - 10000, rh = H / N, dpr = devicePixelRatio || 1;
-  wctx.clearRect(0, 0, W, H);
-  const X = (t) => (t - t0) / 10000 * W;
+  const up = set.wf === "v", cv = up ? wfv : wf;
+  if (!sizeCanvas(cv)) return;
+  const c = cv.getContext("2d"), W = cv.width, H = cv.height, now = viewNow(), t0 = now - 10000, dpr = devicePixelRatio || 1;
+  c.clearRect(0, 0, W, H);
+  /* time axis: across from -10 s (left) to now (right), or upright with now at the top */
+  const len = up ? H : W, lane = (up ? W : H) / N, cap = 400 * dpr;
+  const P = up ? (t) => (now - t) / 10000 * len : (t) => (t - t0) / 10000 * len;
   for (let i = 0; i < N; i++) {
     const a = S[i].samples;
     let k = a.length;
     while (k > 0 && a[k - 1].t >= t0) k--;
     for (; k < a.length; k++) {
-      const s = a[k], x0 = X(s.t), x1 = k + 1 < a.length ? X(a[k + 1].t) : X(now);
-      wctx.fillStyle = s.status === 0 ? rampColor(colorT(s.d)) : C.unknown;
-      wctx.fillRect(x0, i * rh + dpr, Math.max(dpr, Math.min(x1 - x0, 400 * dpr)), rh - 2 * dpr);
+      const s = a[k], p0 = P(s.t), p1 = k + 1 < a.length ? P(a[k + 1].t) : P(now);
+      const size = Math.max(dpr, Math.min(Math.abs(p1 - p0), cap));
+      c.fillStyle = s.status === 0 ? rampColor(colorT(s.d)) : C.unknown;
+      if (up) c.fillRect(i * lane + dpr, p0 - size, lane - 2 * dpr, size);
+      else c.fillRect(p0, i * lane + dpr, size, lane - 2 * dpr);
     }
   }
 }

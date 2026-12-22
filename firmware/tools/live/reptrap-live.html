@@ -107,9 +107,18 @@
           <div class="card-head"><h2>Seitenansicht</h2><span class="sub">Sichtkegel (18°) bis zum gemessenen Abstand</span></div>
           <div class="card-body"><svg class="chart" id="side" role="img" aria-label="Seitenansicht der vier Sichtkegel"></svg></div>
         </section>
+        <section class="card" id="wfv-card" hidden>
+          <div class="card-head"><h2>Verlauf</h2><span class="spacer"></span>
+            <span class="seg" role="group" aria-label="Richtung des Verlaufs"><button data-wf="h" title="eine Zeile pro Sensor">waagrecht</button><button data-wf="v" title="Sensoren 1–4 nebeneinander wie am Gerät">senkrecht</button></span>
+            <span class="sub" style="flex-basis:100%">letzte 10 s, jetzt oben, Farbe = Abstand</span></div>
+          <div class="wfv"><span></span><div class="wfv-cols"><span>1</span><span>2</span><span>3</span><span>4</span></div>
+            <div class="wfv-axis"><span>jetzt</span><span>−5 s</span><span>−10 s</span></div>
+            <canvas class="chart" id="wfv" aria-label="Verlauf der Abstände der letzten 10 Sekunden, Sensoren nebeneinander"></canvas></div>
+        </section>
         <div class="legend span2" id="legend"></div>
-        <section class="card span2">
-          <div class="card-head"><h2>Verlauf</h2><span class="sub">letzte 10 Sekunden, eine Zeile pro Sensor, Farbe = Abstand</span></div>
+        <section class="card span2" id="wfh-card">
+          <div class="card-head"><h2>Verlauf</h2><span class="sub">letzte 10 Sekunden, eine Zeile pro Sensor, Farbe = Abstand</span><span class="spacer"></span>
+            <span class="seg" role="group" aria-label="Richtung des Verlaufs"><button data-wf="h" title="eine Zeile pro Sensor">waagrecht</button><button data-wf="v" title="Sensoren 1–4 nebeneinander wie am Gerät">senkrecht</button></span></div>
           <div class="wf"><div class="wf-rows"><span>1</span><span>2</span><span>3</span><span>4</span></div>
             <canvas class="chart" id="wf" aria-label="Verlauf der Abstände der letzten 10 Sekunden"></canvas>
             <div class="axis-time"><span>−10 s</span><span>−5 s</span><span>jetzt</span></div></div>

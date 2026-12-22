@@ -313,8 +313,9 @@ again. "Alles zurücksetzen" (click twice) removes both.
   measurement (with "Glättung", only when at least half of the samples are invalid).
 - **Seitenansicht** (side view): the four cones down to the measured distance, ground (dashed) and
   threshold (dotted) from the calibration, height of an object.
-- **Verlauf**: the last 10 s, one row per sensor. Something walking along the row shows up as a
-  diagonal, so the direction can be seen.
+- **Verlauf**: the last 10 s next to the two drawings, sensors 1–4 side by side from left to right
+  as on the device, now at the top. Something walking along the row shows up as a diagonal, so
+  the direction can be seen. "waagrecht" shows it across the page instead, one row per sensor.
 - **Messwerte**: distance, height, status, sigma, signal, ambient light, ground, threshold, rate.
 
 **Höhe & Rauschen** — one row per sensor:
