@@ -19,9 +19,10 @@
 #define BOARD_TOF_INT_PINS {GPIO_NUM_21, GPIO_NUM_18, GPIO_NUM_6, GPIO_NUM_7}
 /* 7-bit I2C addresses assigned at start-up (default address is 0x29) */
 #define BOARD_TOF_ADDRS {0x14, 0x1E, 0x28, 0x32}
-/* Per-sensor offset added to the inter-measurement period so that the free running
- * sensors drift past each other instead of pulsing in sync (mutual interference). */
-#define BOARD_TOF_IM_OFFSET_MS {0, 3, 7, 9}
+/* Per-sensor offset in percent of the inter-measurement period, so that the free running
+ * sensors drift past each other instead of pulsing in sync (mutual interference).
+ * At 100 ms: 100 / 103 / 107 / 109 ms. */
+#define BOARD_TOF_IM_OFFSET_PCT {0, 3, 7, 9}
 
 /* Camera remote via ILD213T opto coupler to 3.5 mm jack J3, active high */
 #define BOARD_PIN_SHUTTER GPIO_NUM_11

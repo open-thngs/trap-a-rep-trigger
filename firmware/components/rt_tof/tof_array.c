@@ -13,7 +13,7 @@ static const char *TAG = "tof";
 static const gpio_num_t k_xshut[BOARD_TOF_COUNT] = BOARD_TOF_XSHUT_PINS;
 static const gpio_num_t k_int[BOARD_TOF_COUNT] = BOARD_TOF_INT_PINS;
 static const uint8_t k_addr[BOARD_TOF_COUNT] = BOARD_TOF_ADDRS;
-static const uint8_t k_im_off[BOARD_TOF_COUNT] = BOARD_TOF_IM_OFFSET_MS;
+static const uint8_t k_im_off[BOARD_TOF_COUNT] = BOARD_TOF_IM_OFFSET_PCT;
 
 typedef struct {
     vl53_t dev;
@@ -146,8 +146,10 @@ esp_err_t tof_arm(int i, const tof_settings_t *s, uint16_t threshold_mm)
 {
     vl53_t *d = &s_sen[i].dev;
     esp_err_t err = vl53_stop(d);
-    if (err == ESP_OK) err = vl53_set_interrupt(d, VL53_INT_LEVEL_LOW, threshold_mm, threshold_mm);
-    if (err == ESP_OK) err = vl53_set_inter_measurement_ms(d, (uint32_t)s->interval_ms + k_im_off[i]);
+    /* the sensor fires at distance <= its threshold, a detection is distance < threshold_mm */
+    uint16_t int_mm = threshold_mm > 1 ? threshold_mm - 1 : threshold_mm;
+    if (err == ESP_OK) err = vl53_set_interrupt(d, VL53_INT_LEVEL_LOW, int_mm, int_mm);
+    if (err == ESP_OK) err = vl53_set_inter_measurement_us(d, (uint32_t)s->interval_ms * 10u * (100u + k_im_off[i]));
     if (err == ESP_OK) err = vl53_clear_interrupt(d);
     if (err == ESP_OK) err = vl53_start(d);
     return err;

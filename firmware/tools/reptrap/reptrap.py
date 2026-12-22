@@ -35,6 +35,7 @@ PROMPT = "reptrap>"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ESP_LOG = re.compile(r"^[IWE] \(\d+\) \w+:")  # firmware log lines, e.g. "I (1949) tof: ..."
 MODES = ["photo", "count", "both"]
+PROFILES = ["eco", "balanced", "fast", "custom", "max"]
 TOF_ROW = re.compile(r"^\s+([1-4])\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+\((\d+)\)", re.M)
 CSV_HEADER = "device,nr,animal,first,start_utc,device_s,sensor,duration_ms,min_dist_mm,height_mm,stale"
 CSV_ROW = re.compile(r"^[0-9a-f:]{17},\d+,\d+,[01],[0-9T:.\-Z]*,\d+\.\d\d,[1-4],\d+,\d+,\d+,[01]$")
@@ -251,6 +252,8 @@ def c_config(dev, a):
         for name, value in zip(a.args[::2], a.args[1::2]):
             if name == "mode" and value in MODES:
                 value = str(MODES.index(value))
+            if name == "profile" and value in PROFILES:
+                value = str(PROFILES.index(value))
             out = dev.cmd(f"config set {name} {value}", timeout=90)
             if out:
                 print(out)

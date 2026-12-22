@@ -246,13 +246,21 @@ esp_err_t vl53_set_inter_measurement_ms(vl53_t *s, uint32_t ms)
     if (ms < 10 || ms > 60000) {
         return ESP_ERR_INVALID_ARG;
     }
+    return vl53_set_inter_measurement_us(s, ms * 1000);
+}
+
+esp_err_t vl53_set_inter_measurement_us(vl53_t *s, uint32_t us)
+{
+    if (us < 10000 || us > 70000000) {
+        return ESP_ERR_INVALID_ARG;
+    }
     uint16_t pll = 0;
     esp_err_t err = rd16(s, REG_OSC_CALIBRATE, &pll);
     if (err != ESP_OK) {
         return err;
     }
     pll &= 0x3FF;
-    uint32_t val = (uint32_t)(1.055f * (float)ms * (float)pll);
+    uint32_t val = (uint32_t)(1.055 * (double)us / 1000.0 * (double)pll);
     return wr32(s, REG_INTERMEASUREMENT, val);
 }
 

@@ -806,14 +806,18 @@ static void on_button(void)
 
 /* ---------------------------------------------------------------- commands */
 
-static void tof_stream(int n, int only)
+static void tof_stream(int n, int only, bool quiet)
 {
     stop_all();
     uint8_t mask = 0;
+    int64_t t_start[BOARD_TOF_COUNT] = {0}, t_first[BOARD_TOF_COUNT] = {0}, t_last[BOARD_TOF_COUNT] = {0};
+    int valid[BOARD_TOF_COUNT] = {0};
+    double sum[BOARD_TOF_COUNT] = {0}, sq[BOARD_TOF_COUNT] = {0};
     for (int i = 0; i < BOARD_TOF_COUNT; i++) {
         if ((s_st.present_mask & (1u << i)) && (only == 0 || only == i + 1)) {
             mask |= 1u << i;
-            tof_sample_mode(i, (uint16_t)(s_cfg.inter_measurement_ms + i * 3));
+            tof_sample_mode(i, (uint16_t)(s_cfg.inter_measurement_ms + (only ? 0 : i * 3)));
+            t_start[i] = esp_timer_get_time();
         }
     }
     printf("sensor  dist  status  sigma  signal  ambient  spads  (threshold)\n");
@@ -830,15 +834,35 @@ static void tof_stream(int n, int only)
             if (!tof_int_low(i)) {
                 continue;
             }
+            t_last[i] = esp_timer_get_time();
+            if (got[i] == 0) {
+                t_first[i] = t_last[i];
+            }
             vl53_meas_t m;
             if (tof_read(i, &m) == ESP_OK) {
-                printf("  %d    %4u   %3u    %4u   %5u   %5u   %4u   (%u)\n", i + 1, m.distance_mm, m.status,
-                       m.sigma_mm, m.signal_kcps, m.ambient_kcps, m.spad_nb, s_st.base[i].threshold_mm);
+                if (!quiet) {
+                    printf("  %d    %4u   %3u    %4u   %5u   %5u   %4u   (%u)\n", i + 1, m.distance_mm, m.status,
+                           m.sigma_mm, m.signal_kcps, m.ambient_kcps, m.spad_nb, s_st.base[i].threshold_mm);
+                }
+                if (m.status == 0) {
+                    valid[i]++;
+                    sum[i] += m.distance_mm;
+                    sq[i] += (double)m.distance_mm * m.distance_mm;
+                }
             }
             tof_clear(i);
             got[i]++;
         }
         vTaskDelay(1);
+    }
+    for (int i = 0; i < BOARD_TOF_COUNT; i++) { /* timing: first sample after start, then the period */
+        if ((mask & (1u << i)) && got[i] >= 2) {
+            double mean = valid[i] ? sum[i] / valid[i] : 0, var = valid[i] ? sq[i] / valid[i] - mean * mean : 0;
+            printf("timing sensor %d: first sample %.1f ms after start, then every %.1f ms (%d samples); valid %d, "
+                   "mean %.1f mm, sd %.2f mm\n",
+                   i + 1, (t_first[i] - t_start[i]) / 1000.0, (t_last[i] - t_first[i]) / 1000.0 / (got[i] - 1), got[i],
+                   valid[i], mean, var > 0 ? sqrt(var) : 0.0);
+        }
     }
     stop_all();
     arm_all();
@@ -937,7 +961,7 @@ static esp_err_t handle_cmd(const app_cmd_t *c)
         factory_cal(c->arg0 > 0 ? (int)c->arg0 : 100, (app_factory_op_t)c->arg1);
         return ESP_OK;
     case APP_CMD_TOF_STREAM:
-        tof_stream(c->arg0 > 0 ? (int)c->arg0 : 20, (int)c->arg1);
+        tof_stream(c->arg0 > 0 ? (int)c->arg0 : 20, (int)(c->arg1 & 0xFF), (c->arg1 & 0x100) != 0);
         return ESP_OK;
     case APP_CMD_CONFIG_SET: {
         const cfg_desc_t *d = cfg_find(c->name);

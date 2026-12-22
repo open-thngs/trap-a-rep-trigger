@@ -8,7 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum { PROFILE_ECO = 0, PROFILE_BALANCED = 1, PROFILE_FAST = 2, PROFILE_CUSTOM = 3 } cfg_profile_t;
+/* max: the fastest the sensor can do with acceptable noise (measured: 12 ms needs macro period <= 50,
+ * sd 2.9 mm instead of 2.0 mm at 150). custom stays 3 because the value is stored in NVS. */
+typedef enum { PROFILE_ECO = 0, PROFILE_BALANCED = 1, PROFILE_FAST = 2, PROFILE_CUSTOM = 3, PROFILE_MAX = 4 } cfg_profile_t;
 
 /* What a detection does: take photos, count events (no camera), or both. */
 typedef enum { MODE_PHOTO = 0, MODE_COUNT = 1, MODE_BOTH = 2 } cfg_mode_t;

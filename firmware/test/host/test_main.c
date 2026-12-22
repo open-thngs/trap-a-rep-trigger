@@ -217,11 +217,15 @@ static void test_config(void)
     CHECK(c.macro_period == 150); /* profile restores the default macro period */
     CHECK(cfg_set(&c, d, PROFILE_BALANCED));
     CHECK(c.inter_measurement_ms == 50);
+    CHECK(cfg_set(&c, d, PROFILE_MAX));
+    CHECK(c.inter_measurement_ms == 12 && c.macro_period == 50);
+    CHECK(cfg_set(&c, d, PROFILE_BALANCED));
+    CHECK(c.macro_period == 150);
 
     const cfg_desc_t *im = cfg_find("inter_measurement_ms");
     CHECK(cfg_set(&c, im, 200));
     CHECK(c.profile == PROFILE_CUSTOM);
-    CHECK(!cfg_set(&c, im, 10));    /* below 20 ms */
+    CHECK(!cfg_set(&c, im, 9));     /* below 10 ms */
     CHECK(!cfg_set(&c, im, 70000)); /* above 60000 ms */
     CHECK(c.inter_measurement_ms == 200);
 

@@ -161,21 +161,47 @@ dc:54:75:f1:df:44,3,3,1,2026-12-21T16:07:40.02Z,1797869260.02,1,800,236,24,0
 
 ### Speed profiles
 
-| profile | interval | current (4 sensors, estimate at macro 30) | 3000 mAh |
-|---|---|---|---|
-| `eco` (default) | 100 ms | ≈ 3.5 mA | ≈ 5 weeks |
-| `balanced` | 50 ms | ≈ 7 mA | ≈ 2–3 weeks |
-| `fast` | 20 ms | ≈ 18 mA | ≈ 1 week |
+| profile | interval / macro period | detection limit (noise) | current, whole device | 3000 mAh |
+|---|---|---|---|---|
+| `eco` (default) | 100 ms / 150 | sd ≈ 2 mm, threshold ≈ 4 mm above ground | ≈ 13 mA | ≈ 9 days |
+| `balanced` | 50 ms / 150 | same | ≈ 26 mA | ≈ 4.5 days |
+| `fast` | 20 ms / 150 | same | ≈ 64 mA | ≈ 2 days |
+| `max` | 12 ms / 50 | sd ≈ 3 mm, threshold ≈ 6–7 mm | ≈ 55 mA | ≈ 2 days |
+| for comparison | 100 ms / 30 | sd ≈ 4 mm | ≈ 5.6 mA | ≈ 20 days |
+| for comparison | 200 ms / 150 | sd ≈ 2 mm | ≈ 6.6 mA | ≈ 17 days |
 
-All profiles use `macro_period` 150 (default). It halves the noise compared to 30 (σ ≈ 2 mm
-instead of 3–5 mm), so smaller objects are detected; measurements at 20, 50 and 100 ms were all
-valid. The longer integration costs current: the figures above are AN5870 estimates for
-macro 30 and will be higher. Current with macro 150 is not measured yet. For maximum battery
-life, set `macro_period 30` (profile becomes `custom`).
+Current is calculated, not measured (the board cannot measure current or battery voltage):
 
-Latency from object to shutter signal is about half an interval, plus the measurement time,
-plus `focus_lead_ms`. To keep camera latency low, switch off the camera's standby and use
-manual focus.
+- Sensors after ST AN5870 section 5.3 (2.8 V, full ROI, ±8 % typ.), with the ground in view:
+  I [µA] = 1000 / interval [ms] × (1.6081 × macro_period + 90.503). Without a target in range
+  (mounted too high) 0.8749 × macro_period + 62.298 instead, roughly 40 % less.
+- Plus about 0.3 mA: ESP32-S3 light sleep 0.24 mA, AP2112K 0.055 mA, charger and Hall switch
+  about 1 µA each. Each photo adds about 16 µAh (optocouplers ≈ 45 mA per channel for the
+  0.5 s pulse), 1000 photos ≈ 16 mAh.
+- 90 % of 3000 mAh usable; cold reduces it.
+- To measure: multimeter (mA range) in series with the battery, or a lab supply / Nordic
+  PPK2 at 3.7 V instead of the battery. Not via USB: USB only charges, and with USB the
+  device does not sleep.
+
+Speed limits of the sensor (measured): one measurement takes about 17–20 ms at macro period 150,
+about 11 ms at 50 and less than 10 ms at 30. With a shorter interval every second measurement is
+skipped (10 ms at macro 150 gives 19.7 ms), so 20 ms is the fastest with macro 150. `max` uses
+12 ms with macro 50: faster than `fast`, a little less current, but more noise, so objects
+must be a few mm taller. A 10-minute idle test with `max` gave no false photo.
+
+Latency from object to shutter signal is the wait for the next measurement (0 … one
+interval), plus the confirmation (`focus_lead_ms` runs at the same time):
+
+| profile | confirmation | object → shutter signal |
+|---|---|---|
+| `eco` | restart at 20 ms: 22 ms (measured) | 23–123 ms |
+| `balanced` | same | 23–73 ms |
+| `fast` | next regular measurement ≈ 20 ms | ≈ 20–43 ms |
+| `max` | next regular measurement ≈ 12 ms | ≈ 13–26 ms |
+
+Every photo stores its latency (first measurement below the threshold → shutter signal) in
+the log; `status` and `log` show last / mean / min / max, so settings can be compared. The
+camera's own shutter lag comes on top: switch off its standby and use manual focus.
 
 ## PC tool `reptrap` (USB)
 
@@ -202,7 +228,7 @@ reptrap events export [file.csv]      sync the clock, save the events since the 
 reptrap events export --all [file]    everything stored, also what was exported before
 reptrap events clear                  erase the event store (asks first)
 reptrap config [get [name]]           settings
-reptrap config set <name> <value> ... change settings (mode also takes photo/count/both)
+reptrap config set <name> <value> ... change settings (mode / profile also take names)
 reptrap log [show [n] | clear]        trigger log
 reptrap trigger | i2c | led <color> | reboot
 reptrap shell                         the interactive device console
@@ -253,7 +279,7 @@ then type `help`.
 status                        mode, sensors, baselines, counters
 mode [photo|count|both]       operating mode (same as config set mode 0/1/2)
 i2c_scan                      expect 0x14 0x1e 0x28 0x32
-tof [n] [sensor]              live distance/status/sigma/signal/ambient
+tof [n] [sensor] [q]          live distance/status/sigma/signal/ambient; q: only timing + noise
 calibrate [-c]                new baseline (-c: with countdown)
 factory_cal [mm]              step 1: offset, flat target at mm (default 100) in front of all sensors
 factory_cal xtalk <mm>        step 2 (cover glass only): crosstalk, flat target farther away (300..600 mm)

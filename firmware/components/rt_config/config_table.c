@@ -10,8 +10,8 @@ const cfg_desc_t g_cfg_desc[] = {
     {"mode", "mode", 0xBA, true, 0, 2, MODE_PHOTO, OFF(mode), "0=photo 1=count (no camera) 2=both"},
     {"count_gap_ms", "count_gap", 0xBB, false, 100, 60000, 1000, OFF(count_gap_ms), "sensor clear this long -> its event ends"},
     {"count_merge_ms", "count_merge", 0xBC, false, 0, 5000, 300, OFF(count_merge_ms), "neighbour sees it within this time -> same animal (0=off)"},
-    {"profile", "profile", 0xAD, true, 0, 3, PROFILE_ECO, OFF(profile), "0=eco(100ms) 1=balanced(50ms) 2=fast(20ms) 3=custom"},
-    {"inter_measurement_ms", "im_ms", 0xA3, true, 20, 60000, 100, OFF(inter_measurement_ms), "sensor measuring interval"},
+    {"profile", "profile", 0xAD, true, 0, 4, PROFILE_ECO, OFF(profile), "0=eco(100ms) 1=balanced(50ms) 2=fast(20ms) 3=custom 4=max(12ms, macro 50)"},
+    {"inter_measurement_ms", "im_ms", 0xA3, true, 10, 60000, 100, OFF(inter_measurement_ms), "sensor measuring interval"},
     {"macro_period", "macro", 0xA2, true, 1, 200, 150, OFF(macro_period), "integration time: higher = less noise, more current (255 measured unusable)"},
     {"sigma_thresh_mm", "sigma", 0xA1, true, 1, 16383, 45, OFF(sigma_thresh_mm), "max sigma of a valid measurement"},
     {"signal_thresh_kcps", "signal", 0xA0, true, 1, 16383, 1600, OFF(signal_thresh_kcps), "min signal of a valid measurement"},
@@ -91,6 +91,9 @@ bool cfg_set(app_config_t *c, const cfg_desc_t *d, int32_t value)
         if (value <= PROFILE_FAST) {
             c->inter_measurement_ms = im[value];
             c->macro_period = cfg_find("macro_period")->def;
+        } else if (value == PROFILE_MAX) {
+            c->inter_measurement_ms = 12;
+            c->macro_period = 50;
         }
     } else if (d->offset == OFF(inter_measurement_ms) || d->offset == OFF(macro_period)) {
         c->profile = PROFILE_CUSTOM;

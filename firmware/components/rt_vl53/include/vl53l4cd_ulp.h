@@ -56,7 +56,8 @@ esp_err_t vl53_stop(vl53_t *s);
 esp_err_t vl53_read(vl53_t *s, vl53_meas_t *m);
 
 esp_err_t vl53_set_macro_timing(vl53_t *s, uint16_t macro_period);      /* 1..255 */
-esp_err_t vl53_set_inter_measurement_ms(vl53_t *s, uint32_t ms);       /* 20..60000 */
+esp_err_t vl53_set_inter_measurement_ms(vl53_t *s, uint32_t ms);       /* 10..60000 */
+esp_err_t vl53_set_inter_measurement_us(vl53_t *s, uint32_t us);       /* 10000..70000000 */
 esp_err_t vl53_set_roi(vl53_t *s, uint8_t width);                      /* 4..16 */
 esp_err_t vl53_set_interrupt(vl53_t *s, vl53_int_mode_t mode, uint16_t low_mm, uint16_t high_mm);
 esp_err_t vl53_set_signal_threshold(vl53_t *s, uint16_t kcps);         /* 1..16383 */

@@ -44,12 +44,12 @@ static int cmd_status(int argc, char **argv)
     app_config_t cfg;
     app_get_status(&st);
     app_get_config(&cfg);
-    static const char *const profiles[] = {"eco", "balanced", "fast", "custom"};
+    static const char *const profiles[] = {"eco", "balanced", "fast", "custom", "max"};
     static const char *const modes[] = {"photo", "count", "both"};
     printf("mode      %s, %s\n", st.service_mode ? "service (USB)" : "field", modes[st.mode % 3]);
     printf("state     %s\n", app_state_name(st.state));
     printf("profile   %s, interval %" PRId32 " ms, macro period %" PRId32 "\n",
-           profiles[cfg.profile & 3], cfg.inter_measurement_ms, cfg.macro_period);
+           profiles[cfg.profile <= PROFILE_MAX ? cfg.profile : PROFILE_CUSTOM], cfg.inter_measurement_ms, cfg.macro_period);
     printf("temp      %.1f C (calibrated at %.1f C)\n", st.temp_c, st.temp_base_c);
     printf("photos    %" PRIu32 " triggers, %" PRIu32 " series photos, %" PRIu32 " rejected\n", st.accepted,
            st.series, st.rejected);
@@ -82,7 +82,10 @@ static int cmd_i2c_scan(int argc, char **argv)
 
 static int cmd_tof(int argc, char **argv)
 {
-    return run(APP_CMD_TOF_STREAM, arg_int(argc, argv, 1, 20), arg_int(argc, argv, 2, 0));
+    /* "q" as last argument: no line per sample, only the summary (exact timing) */
+    bool quiet = argc > 1 && strcmp(argv[argc - 1], "q") == 0;
+    int sensor = argc - quiet > 2 ? (int)arg_int(argc, argv, 2, 0) : 0;
+    return run(APP_CMD_TOF_STREAM, arg_int(argc, argv, 1, 20), sensor | (quiet ? 0x100 : 0));
 }
 
 static int cmd_calibrate(int argc, char **argv)
@@ -503,7 +506,7 @@ void cmds_start(void)
     const esp_console_cmd_t cmds[] = {
         {.command = "status", .help = "mode, sensors, baselines, counters", .func = cmd_status},
         {.command = "i2c_scan", .help = "list I2C devices (expect 0x14 0x1e 0x28 0x32)", .func = cmd_i2c_scan},
-        {.command = "tof", .help = "live measurements", .hint = "[samples] [sensor 1-4]", .func = cmd_tof},
+        {.command = "tof", .help = "live measurements, then timing and noise", .hint = "[samples] [sensor 1-4] [q = summary only]", .func = cmd_tof},
         {.command = "calibrate", .help = "new baseline for all sensors", .hint = "[-c = with countdown]",
          .func = cmd_calibrate},
         {.command = "factory_cal", .help = "offset (step 1, 100 mm) / cover glass crosstalk (step 2, farther target) calibration",
