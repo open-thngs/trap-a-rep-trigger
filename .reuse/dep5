@@ -1,22 +1,27 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: KiBot-CICI-Template
-Upstream-Contact: nerdyscout <nerdyscout@posteo.de>
-Source: github.com/nerdyscout/KiBot-CICD-Template
+Upstream-Name: RepTrap
+Upstream-Contact: Mirko Häberlin
+Source: https://github.com/open-thngs/trap-a-rep-trigger
 
 Files: pcb/*
-Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
+Copyright: 2023-2024, Mirko Häberlin and contributors
 License: CERN-OHL-P-2.0
 
-Files: pcb/docs/* README.md
-Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
+Files: README.md pcb/README.md
+Copyright: 2023-2026, Mirko Häberlin
 License: CC-BY-SA-4.0
 
-Files: archive/src/* lib/* include/* test/*
+Files: archive/src/*
+Copyright: 2023-2024, Mirko Häberlin
+License: GPL-3.0-or-later
+
+Files: lib/* include/* test/*
 Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
 License: GPL-3.0-or-later
 
 Files: .gitignore .kibot/* *.yml *.yaml *.ini
 Copyright: 2022, nerdyscout <nerdyscout@posteo.de>
+           2023-2026, Mirko Häberlin
 License: CC0-1.0
 
 Files: firmware/*

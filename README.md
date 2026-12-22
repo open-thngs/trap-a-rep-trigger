@@ -92,7 +92,7 @@ file or in [`.reuse/dep5`](.reuse/dep5):
 | `firmware/`, `archive/src/` | GPL-3.0-or-later |
 | `firmware/components/rt_vl53/vl53_ulp_config.inc` | MIT |
 | `pcb/`, images, housing | CERN-OHL-P-2.0 |
-| this README | CC-BY-SA-4.0 |
+| this README, the READMEs in `pcb/`, `housing/` and `archive/` | CC-BY-SA-4.0 |
 | configuration files | CC0-1.0 |
 
 License texts are in [`LICENSES/`](LICENSES).
