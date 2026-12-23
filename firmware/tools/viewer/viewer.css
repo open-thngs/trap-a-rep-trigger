@@ -1,0 +1,48 @@
+/* RepTrap Auswertung: layout of the views (the design system is in ../shared/ui.css) */
+
+:root {
+  /* data colours: small / large animals (validated categorical pair), unknown size */
+  --small: #257de0;
+  --large: #f47230;
+  --unknown-size: #9aa4b2;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --small: #338ced; --large: #e76624; --unknown-size: #6f7a8a; }
+}
+
+.view { display: flex; flex-direction: column; gap: var(--s2); }
+
+/* empty state: drop zone fills the workspace */
+.drop { flex: 1; display: grid; place-items: center; text-align: center; padding: var(--s4);
+  border: 2px dashed var(--border-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--text-2); }
+.drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.drop h2 { margin: 0 0 var(--s1); font-size: 18px; font-weight: 600; color: var(--text); }
+.drop p { margin: 0 0 var(--s1); max-width: 56ch; }
+.drop .btn { margin-top: var(--s2); }
+
+/* overview */
+.grid-over { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: minmax(200px, 1.3fr) minmax(180px, 1fr); gap: var(--s2); }
+.grid-over .wide { grid-column: 1 / -1; }
+.notes { display: flex; flex-direction: column; gap: 4px; padding: 12px var(--s2); border-radius: var(--r); background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); font-size: 13px; }
+
+/* timeline */
+.fill { flex: 1; }
+#tl { cursor: grab; touch-action: none; }
+#tl.drag { cursor: grabbing; }
+.help { color: var(--text-3); font-size: 12px; line-height: 16px; margin-top: var(--s1); }
+
+/* table */
+.table-card { flex: 1; }
+.table-card .tablewrap { flex: 1; }
+
+/* sidebar bits */
+.label-row { display: flex; align-items: center; justify-content: space-between; height: 20px; }
+.label-row .btn { margin-right: -8px; color: var(--accent); }
+.files { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--text-2); line-height: 16px; }
+.files .f { display: flex; justify-content: space-between; gap: var(--s1); }
+.files .f span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files .f span:last-child { color: var(--text-3); flex: none; }
+.order { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.chip { border: 1px solid var(--border-strong); border-radius: 6px; padding: 0 var(--s1); font-size: 12px; line-height: 22px; }
+.topbar .control { width: auto; }

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RepTrap Auswertung</title>
+<!-- Offline viewer for "reptrap events export" CSV files. Runs from the file system, no network, no libraries.
+     Files: this page (layout), viewer.css + viewer.js (this tool), ../shared/ui.css + ui.js (design system, helpers). -->
+<link rel="stylesheet" href="../shared/ui.css">
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<div class="app">
+  <!-- ====================================================== sidebar: data, views, filters -->
+  <aside class="sidebar" aria-label="Steuerung">
+    <div class="brand"><div class="logo">RT</div>
+      <div><div class="brand-name">RepTrap Auswertung</div><div class="brand-sub">Zählungen aus CSV-Exporten</div></div></div>
+
+    <section class="side-section" aria-label="Daten">
+      <button class="btn btn-primary btn-block" id="open">CSV-Dateien öffnen …</button>
+      <button class="btn btn-block" id="add" disabled title="weitere Exporte oder Geräte dazuladen">Weitere Dateien hinzufügen</button>
+      <div class="files" id="files"><span class="side-note">Noch keine Daten geladen.</span></div>
+      <input type="file" id="file" accept=".csv,text/csv" multiple hidden>
+    </section>
+
+    <nav class="side-section" aria-label="Ansichten">
+      <h3 class="side-title">Ansicht</h3>
+      <div class="nav">
+        <button data-view="over"><span class="nav-row"><span class="t">Übersicht</span><span class="k">1</span></span></button>
+        <button data-view="time"><span class="nav-row"><span class="t">Zeitachse</span><span class="k">2</span></span></button>
+        <button data-view="table"><span class="nav-row"><span class="t">Tabelle</span><span class="k">3</span></span></button>
+      </div>
+    </nav>
+
+    <section class="side-section" aria-label="Filter">
+      <h3 class="side-title">Filter</h3>
+      <div class="field" id="fld-range"><div class="label-row"><span class="label">Zeitraum</span>
+          <button class="btn btn-sm btn-ghost" id="f-all" title="Zeitfilter aufheben">alles zeigen</button></div>
+        <input type="datetime-local" class="control" id="f-from" step="1" aria-label="Zeitraum von">
+        <input type="datetime-local" class="control" id="f-to" step="1" aria-label="Zeitraum bis">
+        <div class="err" id="err-range" hidden></div></div>
+      <div class="field" id="f-devices-grp" hidden><span class="label">Geräte</span><div class="checks" id="f-devices"></div></div>
+      <div class="field"><span class="label">Sensoren</span><div class="checks" id="f-sensors"></div></div>
+      <div class="field"><label for="f-size">Größe</label>
+        <select class="control" id="f-size"><option value="all">alle Tiere</option><option value="small">nur kleine</option>
+          <option value="large">nur große</option><option value="unknown">nur unbekannte Größe</option></select></div>
+      <div class="row">
+        <div class="field" id="fld-thr"><label for="f-thr" title="Tiere mit größter Höhe unter diesem Wert gelten als klein">Klein unter</label>
+          <div class="unit" data-unit="mm"><input type="number" class="control" id="f-thr" min="1" max="255" step="1" inputmode="numeric"></div>
+          <div class="err" id="err-thr" hidden></div></div>
+        <div class="field" id="fld-dur"><label for="f-dur" title="Ereignisse aus nur einer Messung haben 0 ms">Mindestdauer</label>
+          <div class="unit" data-unit="ms"><input type="number" class="control" id="f-dur" min="0" step="50" inputmode="numeric"></div>
+          <div class="err" id="err-dur" hidden></div></div>
+      </div>
+      <label class="check" title="Ein unbewegtes Objekt (z. B. ein Blatt) wurde nach einiger Zeit zum neuen Hintergrund"><input type="checkbox" id="f-stale"> unbewegte Objekte ausblenden</label>
+    </section>
+
+    <details class="group" id="merge">
+      <summary><span class="side-title">Tiere zusammenfassen</span></summary>
+      <div class="body">
+        <div class="side-note" id="m-sum"></div>
+        <div class="field"><label for="m-mode">Zuordnung</label>
+          <select class="control" id="m-mode"><option value="device">wie vom Gerät</option><option value="calc">hier neu berechnen</option></select></div>
+        <div class="field" id="fld-m-win"><label for="m-win" title="Ein Ereignis gehört zum Tier eines Nachbarsensors, wenn dieser höchstens so lange vorher noch etwas gesehen hat. 0 = nie. Das Gerät nutzt 300 ms.">Zeitfenster</label>
+          <div class="unit" data-unit="ms"><input type="number" class="control" id="m-win" min="0" max="10000" step="50"></div>
+          <div class="err" id="err-m-win" hidden></div></div>
+        <div class="field"><label for="m-reach">Sensoren</label>
+          <select class="control" id="m-reach"><option value="1">nur direkte Nachbarn</option><option value="2">bis zwei Sensoren weiter</option>
+            <option value="3">alle eines Geräts</option></select></div>
+        <div class="field" id="fld-m-dh"><label for="m-dh" title="Ereignisse mit größerem Höhenunterschied bleiben getrennte Tiere. 0 = aus.">Höchster Höhenunterschied</label>
+          <div class="unit" data-unit="mm"><input type="number" class="control" id="m-dh" min="0" max="255" step="1"></div>
+          <div class="err" id="err-m-dh" hidden></div></div>
+        <div id="m-side-row" hidden>
+          <label class="check"><input type="checkbox" id="m-side"> Geräte stehen nebeneinander</label>
+          <div class="order" id="m-order" aria-label="Reihenfolge der Geräte" style="margin-top:8px"></div>
+          <div class="field" id="fld-m-xwin" style="margin-top:8px"><label for="m-xwin" title="Die Uhren der Geräte sind nur auf etwa eine Sekunde genau.">Uhr-Toleranz</label>
+            <div class="unit" data-unit="ms"><input type="number" class="control" id="m-xwin" min="0" max="10000" step="100"></div>
+            <div class="err" id="err-m-xwin" hidden></div></div>
+        </div>
+        <div class="side-note">„Neu berechnen“ fasst die Sensor-Ereignisse wie das Gerät zusammen, aber mit diesen Werten.
+          Nebeneinander stehende Geräte so ordnen, dass Sensor 4 eines Geräts neben Sensor 1 des nächsten liegt (⇄ tauscht).</div>
+      </div>
+    </details>
+
+    <div class="side-foot">
+      <div class="side-note">Alles bleibt auf diesem Rechner. Daten und Einstellungen werden im Browser gespeichert.</div>
+      <button class="btn btn-ghost btn-danger btn-block" id="reset">Alles zurücksetzen</button>
+    </div>
+  </aside>
+
+  <!-- ====================================================== workspace -->
+  <main class="main">
+    <header class="topbar">
+      <div><h1 id="view-title">Übersicht</h1><div class="desc" id="view-desc"></div></div>
+      <span class="spacer"></span>
+      <span class="pill num" id="fileinfo" hidden></span>
+      <select class="control" id="tz" aria-label="Uhrzeit" title="Uhrzeiten in lokaler Zeit oder UTC">
+        <option value="local">lokale Zeit</option><option value="utc">UTC</option></select>
+      <button class="btn" id="export" disabled title="die gefilterten Sensor-Ereignisse als CSV speichern">Gefilterte CSV speichern</button>
+    </header>
+
+    <div class="content view" id="empty">
+      <div class="drop" id="drop">
+        <div>
+          <h2>CSV-Dateien hierher ziehen</h2>
+          <p>Erzeugt mit <code>reptrap events export</code>. Mehrere Exporte, auch von mehreren Geräten, werden zusammengeführt;
+            doppelte Einträge zählen nur einmal.</p>
+          <p>Die Dateien bleiben auf diesem Rechner, es wird nichts hochgeladen.</p>
+          <button class="btn btn-primary" id="open2">CSV-Dateien öffnen …</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- -------------------------------------------- view: overview -->
+    <div class="content view" id="view-over" hidden>
+      <div class="tiles" id="tiles"></div>
+      <div class="notes" id="notes" hidden></div>
+      <div class="grid-over">
+        <section class="card wide">
+          <div class="card-head"><h2>Aktivität</h2><span class="sub" id="act-sub"></span><span class="spacer"></span>
+            <span class="legend" id="act-legend"></span>
+            <span class="seg" role="group" aria-label="Darstellung"><button id="act-series" aria-pressed="true">Verlauf</button><button id="act-profile" aria-pressed="false">Tagesprofil</button></span></div>
+          <div class="card-body"><svg class="chart" id="act" role="img" aria-label="Tiere pro Zeitabschnitt"></svg></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Größe der Tiere</h2><span class="sub">größte Höhe über dem Boden je Tier</span></div>
+          <div class="card-body"><svg class="chart" id="hist" role="img" aria-label="Verteilung der Höhe"></svg></div>
+        </section>
+        <section class="card">
+          <div class="card-head"><h2>Pro Sensor</h2><span class="sub">Sensor-Ereignisse, Sensoren in Reihe 1–2–3–4</span></div>
+          <div class="card-body"><svg class="chart" id="sens" role="img" aria-label="Ereignisse pro Sensor"></svg></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- -------------------------------------------- view: timeline -->
+    <div class="content view" id="view-time" hidden>
+      <section class="card fill">
+        <div class="card-head"><h2>Zeitachse</h2><span class="sub">jeder Balken ein Sensor-Ereignis, Länge = Dauer</span><span class="spacer"></span>
+          <span class="legend" id="tl-legend"></span>
+          <button class="btn btn-sm" id="tl-take" title="Zeitfilter auf den sichtbaren Ausschnitt setzen">Ausschnitt als Zeitraum</button>
+          <button class="btn btn-sm" id="tl-reset">Alles zeigen</button></div>
+        <div class="card-body"><canvas class="chart" id="tl" aria-label="Zeitachse der Sensor-Ereignisse"></canvas></div>
+        <div class="help">Mausrad: zoomen · Ziehen: verschieben · Doppelklick: alles · Zeigen auf ein Ereignis hebt das ganze Tier hervor;
+          eine gestrichelte Linie verbindet die Sensor-Ereignisse eines Tiers.</div>
+      </section>
+    </div>
+
+    <!-- -------------------------------------------- view: table -->
+    <div class="content view" id="view-table" hidden>
+      <section class="card table-card">
+        <div class="card-head"><h2>Tabelle</h2><span class="sub" id="tbl-sub"></span><span class="spacer"></span>
+          <span class="seg" role="group" aria-label="Zeilen"><button id="tbl-animals" aria-pressed="true">Tiere</button><button id="tbl-events" aria-pressed="false">Sensor-Ereignisse</button></span></div>
+        <div class="tablewrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+        <div><button class="btn btn-sm" id="tbl-more" hidden style="margin-top:8px">weitere anzeigen</button></div>
+      </section>
+    </div>
+  </main>
+</div>
+<div id="tip" hidden></div>
+<div class="toasts" id="toasts"></div>
+
+<!-- reptrap can put an export in here to open the viewer with data -->
+<script type="text/plain" id="embedded-csv"></script>
+
+<script src="../shared/ui.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

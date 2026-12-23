@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x10000
+phy_init, data, phy,     0x19000,  0x1000
+factory,  app,  factory, 0x20000,  0x180000
+# counting mode event store (append-only ring, ~130k records)
+events,   data, 0x40,    0x1A0000, 0x200000

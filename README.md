@@ -1,38 +1,106 @@
-# Openthing 2 - RepTrap 
+# RepTrap
 
-The RepTrap is a "motion detector" and camera trigger designed to detect small and/or cold-blooded animals such as frogs, lizards, birds, and other wildlife. It doesn't detect motion directly but instead identifies changes in height within the range of its four Time-of-Flight (ToF) sensors. Any height change within this range triggers a connected camera's shutter.
+A camera trigger and counter for small and cold-blooded animals such as frogs and lizards. Passive
+infrared detectors often miss these animals. RepTrap is [Openthing 2](https://www.open-things.de/thing-2.html).
 
-![](img/reptrap_06.jpg)
+The device hangs above a spot and looks down with four time-of-flight distance sensors. Each sensor
+learns the distance to its background. When something comes closer than that background, the device
+triggers a connected camera, counts the animal, or both.
 
+![RepTrap](img/reptrap_06.jpg)
 
-## BLE 
+## Features
 
-The device and software is Bluetooth ready but it is currently missing an App. Here are commands which can be send to configure and change the device:
+- **Height detection:** reacts to height above the ground, not to heat or motion. The threshold
+  adapts to each sensor's measured noise, so animals a few mm tall can be detected close to the ground.
+- **Photo series:** the device focuses at once, then validates the detection before the shutter fires.
+  It keeps taking photos while the animal stays.
+- **Counting:** sensor events and animals are stored with time, duration, sensor and height, then
+  exported as CSV.
+- **Battery operation:** single 18650 cell, light sleep between measurements; speed profiles trade
+  reaction time against runtime.
+- **Configuration:** over USB (console, PC tool, browser page) or BLE.
 
-- Bluetooth Service [`0x7017`]
-    - **Status** Characteristic [`0x701C`]
-      **Description**: Refelcts the current device status as a string
-      **Values**: `running` `calibrating`
-    - **Command** Characteristic [`0x7018`]
-      **Description**: Accepts specific device commands
-      **Values:**
-      - `stop`: Stops the BLE Service on the device
-      - `calibrate`: Triggers a re-calibration of the device
-      - `xtalk`: Triggers an cross-talk and offset calibration of the device (only needed for manufacturing, should not be used)
-      - `trigger`: Triggers the camera shutter and focus signal
-    - **Config** Characteristic [`701D`]
-      **Description**: Using this characteristic you can configure the device (**experimental**). You can send a 3 Byte payload consisting of the type (first byte) and tzhe data(second and third byte). Example `[0xA0, 0x00, 0x00]` Type 0xA0 Signal Threashold with value 0
-      **Values**:
-        - `0xA0` - Signal Threshold
-        - `0xA1` - Sigma Threshold
-        - `0xA2` - Time to Measure
-        - `0xA3` - Measure Interval
+## Components
 
-**Note:** The config characteristic is experimental. The limits of the values might not be checked or some value combination might lead to an unresponsive sensor. A re-flash of the firmware might be needed to fix the device. You can read the datasheet of the ToF Sensor to get the details of this values.
+| Component | Purpose |
+|---|---|
+| [`firmware/`](firmware/README.md) | ESP-IDF firmware (C) for the ESP32-S3: detection, camera, counting, console, BLE |
+| [`firmware/tools/reptrap`](firmware/tools/reptrap/README.md) | PC command line tool (Python): status, settings, calibration, event export |
+| [`firmware/tools/live`](firmware/tools/live/README.md) | browser page (Web Serial): live sensors, the device at work, settings |
+| [`firmware/tools/viewer`](firmware/tools/viewer/README.md) | browser page: evaluate counting exports offline |
+| [`pcb/`](pcb/README.md) | KiCad board, pin map, manufacturing data |
+| [`housing/`](housing/README.md) | 3D data of the case, window and switch |
 
-**Note:** If you want to power the device permanently via USB-C the BLE Service will be started once you boot the device with USB-C connected. You can send teh command to stop the BLE Service to save energy. 
+## Getting started
 
-![](img/_DSC0569_small.jpg)
-![](img/_DSC0587_small.jpg)
-![](img/_DSC0599_small.jpg)
-![](img/_DSC0632_small.jpg)
+You need a RepTrap board with a charged 18650 cell, a USB-C cable and a camera with a 3.5 mm remote
+release.
+
+1. **Build and flash** the firmware. This needs ESP-IDF 5.2 or newer. See [Build](firmware/README.md#build) and [Flash](firmware/README.md#flash).
+2. **Install the PC tool** (Python 3.8+):
+   ```sh
+   pip install -e firmware/tools/reptrap
+   reptrap status
+   ```
+3. **Calibrate once** per device, and again after adding a cover glass:
+   ```sh
+   reptrap factory-cal
+   ```
+4. **Choose the mode and test it.**
+   - Set the mode with `reptrap mode photo|count|both`.
+   - Open the [live page](firmware/tools/live/README.md) in Chrome or Edge to watch detections and tune
+     the trigger settings.
+5. **Install in the field:** remove the magnet where the device will stay, and wait for 2× green.
+   - [Operation](firmware/docs/operation.md) explains the LED codes and what the device does.
+   - For counting, set the clock (`reptrap time sync`) when installing and before exporting.
+
+Further reference: [configuration](firmware/docs/configuration.md), [USB console](firmware/docs/console.md), [BLE](firmware/docs/ble.md).
+
+## Repository structure
+
+```
+firmware/            current firmware, its docs (firmware/docs) and tools (firmware/tools)
+pcb/                 KiCad project
+housing/             case 3D data
+img/                 photos and renders
+archive/             legacy Toit and MicroPython firmware, not maintained (see archive/README.md)
+.github/workflows/   CI, see below
+.kibot/, kibot.yml   KiBot output definitions for the PCB
+LICENSES/, .reuse/   license texts and REUSE metadata
+```
+
+`platformio.ini`, `include/` and `lib/` are unused PlatformIO template files.
+
+## Continuous integration
+
+| Workflow | Runs on | Does |
+|---|---|---|
+| [`reuse.yml`](.github/workflows/reuse.yml) | every push and pull request | REUSE license compliance check |
+| [`kibot.yml`](.github/workflows/kibot.yml) | manual, push with tag `pcb*` / path `pcb/**` | PCB manufacturing data ([details](pcb/README.md#manufacturing-data-kibot)) |
+| [`release.yml`](.github/workflows/release.yml) | tags `v*.*`, `v*.*.*` | GitHub release; also dispatches workflows named `KiBot` and `PlatformIO`, which do not exist under these names |
+
+The ESP-IDF firmware is not built by CI.
+
+## License
+
+The repository follows [REUSE](https://reuse.software). Each file's license is in its `.license`
+file or in [`.reuse/dep5`](.reuse/dep5):
+
+| Files | License |
+|---|---|
+| `firmware/`, `archive/src/` | GPL-3.0-or-later |
+| `firmware/components/rt_vl53/vl53_ulp_config.inc` | MIT |
+| `pcb/`, images, housing | CERN-OHL-P-2.0 |
+| this README, the READMEs in `pcb/`, `housing/` and `archive/` | CC-BY-SA-4.0 |
+| configuration files | CC0-1.0 |
+
+License texts are in [`LICENSES/`](LICENSES).
+
+## Photos and screenshots
+
+<img src="img/_DSC0569_small.jpg" width="24%"> <img src="img/_DSC0587_small.jpg" width="24%"> <img src="img/_DSC0599_small.jpg" width="24%"> <img src="img/_DSC0632_small.jpg" width="24%">
+
+<img src="firmware/tools/live/screenshots/events.png" width="49%"> <img src="firmware/tools/viewer/screenshots/overview.png" width="49%">
+
+Left: the [live page](firmware/tools/live/README.md) showing what the device does. Right: the [counting viewer](firmware/tools/viewer/README.md). Both screenshots use example data.
